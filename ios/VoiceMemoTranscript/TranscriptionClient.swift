@@ -188,8 +188,6 @@ struct TranscriptionClient {
             var footer = Data()
             footer.appendUTF8("\r\n--\(boundary)--\r\n")
             try output.write(contentsOf: footer)
-        } catch let error as TranscriptionClientError {
-            throw error
         } catch {
             throw TranscriptionClientError.unreadableFile
         }
