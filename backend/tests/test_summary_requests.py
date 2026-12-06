@@ -46,6 +46,25 @@ def test_summary_rejects_audio_models_and_audio_payloads():
         assert_text_only_summary_request(
             {"input": {"messages": [{"content": [{"type": "input_audio"}]}]}}
         )
+    with pytest.raises(SummaryError):
+        assert_text_only_summary_request(
+            {"input": {"messages": [{"role": "user", "content": "你好"}], "file_urls": ["https://example.test/a.m4a"]}}
+        )
+    with pytest.raises(SummaryError):
+        assert_text_only_summary_request(
+            {"parameters": {"diarization_enabled": True}, "input": {"messages": [{"content": "你好"}]}}
+        )
+    with pytest.raises(SummaryError):
+        assert_text_only_summary_request(
+            {"clip": "data:audio/mp4;base64,YQ==", "input": {"messages": [{"content": "你好"}]}}
+        )
+
+
+def test_summary_allows_api_words_inside_the_transcript():
+    transcript = "我们讨论了 input_audio、file_urls、data:audio/mp4 和 diarization_enabled。"
+    body = build_summary_request(transcript_text=transcript, model="qwen-plus")
+    assert body["input"]["messages"][1]["content"] == transcript
+    assert_text_only_summary_request(body)
 
 
 def test_extract_summary_text_from_message_format():

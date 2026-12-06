@@ -72,20 +72,17 @@ struct TranscriptionClient {
 
     func create(audioURL: URL, filename: String, config: BackendConfig) async throws -> RemoteJob {
         let url = try endpoint("/v1/transcriptions", config: config)
-        let fileData: Data
-        do {
-            fileData = try Data(contentsOf: audioURL)
-        } catch {
-            throw TranscriptionClientError.unreadableFile
-        }
+        let boundary = "Boundary-\(UUID().uuidString)"
+        let bodyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-memo-upload-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: bodyURL) }
+        try writeMultipart(audioURL: audioURL, filename: filename, boundary: boundary, to: bodyURL)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 60 * 30
-        let boundary = "Boundary-\(UUID().uuidString)"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         applyToken(config, to: &request)
-        let body = multipart(fileData: fileData, filename: filename, boundary: boundary)
-        let (data, response) = try await session.upload(for: request, from: body)
+        let (data, response) = try await session.upload(for: request, fromFile: bodyURL)
         try validate(data: data, response: response)
         return try decode(data)
     }
@@ -156,18 +153,46 @@ struct TranscriptionClient {
         }
     }
 
-    private func multipart(fileData: Data, filename: String, boundary: String) -> Data {
+    /// Writes the multipart body to disk and copies the recording in 1 MB chunks.
+    /// Long Voice Memos can be hundreds of megabytes; they are not held in memory twice.
+    private func writeMultipart(audioURL: URL, filename: String, boundary: String, to destination: URL) throws {
         let safeName = filename
             .replacingOccurrences(of: "\"", with: "")
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
-        var body = Data()
-        body.appendUTF8("--\(boundary)\r\n")
-        body.appendUTF8("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n")
-        body.appendUTF8("Content-Type: application/octet-stream\r\n\r\n")
-        body.append(fileData)
-        body.appendUTF8("\r\n--\(boundary)--\r\n")
-        return body
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+            throw TranscriptionClientError.unreadableFile
+        }
+        let output: FileHandle
+        let input: FileHandle
+        do {
+            output = try FileHandle(forWritingTo: destination)
+            input = try FileHandle(forReadingFrom: audioURL)
+        } catch {
+            throw TranscriptionClientError.unreadableFile
+        }
+        defer {
+            try? output.close()
+            try? input.close()
+        }
+        var header = Data()
+        header.appendUTF8("--\(boundary)\r\n")
+        header.appendUTF8("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n")
+        header.appendUTF8("Content-Type: application/octet-stream\r\n\r\n")
+        do {
+            try output.write(contentsOf: header)
+            while true {
+                guard let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
+                try output.write(contentsOf: chunk)
+            }
+            var footer = Data()
+            footer.appendUTF8("\r\n--\(boundary)--\r\n")
+            try output.write(contentsOf: footer)
+        } catch let error as TranscriptionClientError {
+            throw error
+        } catch {
+            throw TranscriptionClientError.unreadableFile
+        }
     }
 }
 

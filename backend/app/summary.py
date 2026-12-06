@@ -6,8 +6,6 @@ and is not sent again.
 
 from __future__ import annotations
 
-import json
-
 from app.errors import ConfigError, SummaryError
 from app.schemas import Transcript
 
@@ -43,12 +41,42 @@ def assert_summary_model(model: str) -> str:
     return name
 
 
+_AUDIO_STRUCTURE_KEYS = frozenset(
+    {
+        "input_audio",
+        "file_urls",
+        "speaker_diarization_enabled",
+        "diarization_enabled",
+    }
+)
+# Message text and text parts are the transcript. Words inside them are not uploads.
+_OPAQUE_TEXT_KEYS = frozenset({"content", "text"})
+
+
 def assert_text_only_summary_request(body: dict) -> None:
-    blob = json.dumps(body, ensure_ascii=False)
-    forbidden = ("input_audio", "file_urls", "data:audio", "speaker_diarization_enabled", "diarization_enabled")
-    found = [token for token in forbidden if token in blob]
-    if found:
+    """Reject audio-bearing fields. Transcript strings may mention those field names."""
+
+    if _contains_audio_structure(body):
         raise SummaryError("摘要请求只能包含转写文本，不能再次上传音频。")
+
+
+def _contains_audio_structure(node: object) -> bool:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in _AUDIO_STRUCTURE_KEYS:
+                return True
+            if key == "type" and value == "input_audio":
+                return True
+            if key in _OPAQUE_TEXT_KEYS and isinstance(value, str):
+                continue
+            if _contains_audio_structure(value):
+                return True
+        return False
+    if isinstance(node, list):
+        return any(_contains_audio_structure(item) for item in node)
+    if isinstance(node, str) and node.startswith("data:audio"):
+        return True
+    return False
 
 
 def build_summary_request(*, transcript_text: str, model: str) -> dict:
