@@ -1,0 +1,178 @@
+import Foundation
+
+struct RemoteTranscript: Decodable {
+    var text: String
+    var sentences: [TranscriptSentence]
+}
+
+struct RemoteJob: Decodable {
+    var id: String
+    var status: String
+    var filename: String
+    var durationSeconds: Double?
+    var asrModel: String?
+    var diarizationWarning: String?
+    var transcript: RemoteTranscript?
+    var summary: String?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case status
+        case filename
+        case transcript
+        case summary
+        case error
+        case durationSeconds = "duration_seconds"
+        case asrModel = "asr_model"
+        case diarizationWarning = "diarization_warning"
+    }
+}
+
+private struct APIErrorBody: Decodable {
+    var message: String
+}
+
+enum TranscriptionClientError: LocalizedError {
+    case invalidBaseURL
+    case unreadableFile
+    case server(String)
+    case undecodable
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidBaseURL:
+            return "后端地址无效。请在设置里填写 http 或 https 地址。"
+        case .unreadableFile:
+            return "无法读取本地录音。"
+        case .server(let message):
+            return message
+        case .undecodable:
+            return "无法解析后端响应。"
+        }
+    }
+}
+
+struct TranscriptionClient {
+    private let session: URLSession
+
+    init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    func health(config: BackendConfig) async throws {
+        let url = try endpoint("/v1/ping", config: config)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        applyToken(config, to: &request)
+        let (data, response) = try await session.data(for: request)
+        try validate(data: data, response: response)
+    }
+
+    func create(audioURL: URL, filename: String, config: BackendConfig) async throws -> RemoteJob {
+        let url = try endpoint("/v1/transcriptions", config: config)
+        let fileData: Data
+        do {
+            fileData = try Data(contentsOf: audioURL)
+        } catch {
+            throw TranscriptionClientError.unreadableFile
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60 * 30
+        let boundary = "Boundary-\(UUID().uuidString)"
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        applyToken(config, to: &request)
+        let body = multipart(fileData: fileData, filename: filename, boundary: boundary)
+        let (data, response) = try await session.upload(for: request, from: body)
+        try validate(data: data, response: response)
+        return try decode(data)
+    }
+
+    func fetch(id: String, config: BackendConfig) async throws -> RemoteJob {
+        let url = try endpoint("/v1/transcriptions/\(id)", config: config)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 60
+        applyToken(config, to: &request)
+        let (data, response) = try await session.data(for: request)
+        try validate(data: data, response: response)
+        return try decode(data)
+    }
+
+    func wait(id: String, config: BackendConfig) async throws -> RemoteJob {
+        let deadline = Date().addingTimeInterval(30 * 60)
+        while true {
+            try Task.checkCancellation()
+            let job = try await fetch(id: id, config: config)
+            if job.status == "completed" || job.status == "failed" {
+                return job
+            }
+            if Date() >= deadline {
+                throw TranscriptionClientError.server("等待转写超时。可以稍后打开这条录音重试。")
+            }
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
+    private func endpoint(_ path: String, config: BackendConfig) throws -> URL {
+        let trimmed = config.baseURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: trimmed + path),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            throw TranscriptionClientError.invalidBaseURL
+        }
+        return url
+    }
+
+    private func applyToken(_ config: BackendConfig, to request: inout URLRequest) {
+        let token = config.sharedToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+    }
+
+    private func validate(data: Data, response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw TranscriptionClientError.server("没有收到 HTTP 响应。")
+        }
+        guard (200 ... 299).contains(http.statusCode) else {
+            if let body = try? JSONDecoder().decode(APIErrorBody.self, from: data), !body.message.isEmpty {
+                throw TranscriptionClientError.server(body.message)
+            }
+            throw TranscriptionClientError.server("后端返回 HTTP \(http.statusCode)。")
+        }
+    }
+
+    private func decode(_ data: Data) throws -> RemoteJob {
+        do {
+            return try JSONDecoder().decode(RemoteJob.self, from: data)
+        } catch {
+            throw TranscriptionClientError.undecodable
+        }
+    }
+
+    private func multipart(fileData: Data, filename: String, boundary: String) -> Data {
+        let safeName = filename
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        var body = Data()
+        body.appendUTF8("--\(boundary)\r\n")
+        body.appendUTF8("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n")
+        body.appendUTF8("Content-Type: application/octet-stream\r\n\r\n")
+        body.append(fileData)
+        body.appendUTF8("\r\n--\(boundary)--\r\n")
+        return body
+    }
+}
+
+private extension Data {
+    mutating func appendUTF8(_ string: String) {
+        append(Data(string.utf8))
+    }
+}

@@ -1,0 +1,17 @@
+.DS_Store
+**/.DS_Store
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+.env
+**/.env
+!.env.example
+backend/.venv/
+backend/data/
+**/__pycache__/
+.pytest_cache/
+*.pyc
+.idea/
+*.iml
+*.swp
