@@ -4,10 +4,11 @@ import logging
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, FastAPI, File, Header, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from app import __version__
+from app.asr import parse_hotwords_field
 from app.audio import assert_supported_filename
 from app.config import Settings
 from app.errors import AppError, InvalidAudio, NotFound, Unauthorized
@@ -58,10 +59,12 @@ def create_app(settings: Settings | None = None, processor=process_job) -> FastA
         request: Request,
         background: BackgroundTasks,
         file: UploadFile = File(...),
+        hotwords: str | None = Form(default=None),
         authorization: str | None = Header(default=None),
     ) -> JobOut:
         current: Settings = request.app.state.settings
         _check_token(current, authorization)
+        parsed_hotwords = parse_hotwords_field(hotwords)
         filename = _safe_filename(file.filename)
         assert_supported_filename(filename)
         incoming = _incoming_path(current, filename)
@@ -80,7 +83,14 @@ def create_app(settings: Settings | None = None, processor=process_job) -> FastA
         job = store.create(filename)
         destination = _upload_path(current, job.id, filename)
         incoming.rename(destination)
-        background.add_task(request.app.state.processor, job.id, destination, current, store)
+        background.add_task(
+            request.app.state.processor,
+            job.id,
+            destination,
+            current,
+            store,
+            hotwords=parsed_hotwords,
+        )
         return job
 
     @app.get("/v1/transcriptions/{job_id}", response_model=JobOut)

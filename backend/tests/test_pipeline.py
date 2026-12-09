@@ -60,7 +60,7 @@ class ExplodingStorage:
         raise AssertionError("short audio must not delete an object")
 
 
-def _run(tmp_path, duration, storage):
+def _run(tmp_path, duration, storage, hotwords=None):
     source = tmp_path / "memo.wav"
     write_stereo_tone(source, seconds=0.3)
     transcript = sample_transcript()
@@ -78,6 +78,7 @@ def _run(tmp_path, duration, storage):
         summarizer=summarizer,
         storage=storage,
         probe=probe,
+        hotwords=hotwords,
     )
     return result, asr, summarizer, storage
 
@@ -127,6 +128,25 @@ def test_long_audio_uses_filetrans_url_and_not_audio_in_summary(tmp_path):
     assert user_text == render_transcript_for_summary(sample_transcript())
     assert "example.test" not in user_text
     assert "file_urls" not in json.dumps(summarizer.bodies[0])
+
+
+def test_pipeline_sends_vocabulary_only_when_hotwords_exist(tmp_path):
+    words = [{"text": "祺元", "weight": 4}, {"text": "洛柯", "weight": 5}]
+
+    _, short, _, _ = _run(tmp_path, duration=10, storage=ExplodingStorage(), hotwords=words)
+    assert short.short_bodies[0]["parameters"]["vocabulary"] == {"祺元": 4, "洛柯": 5}
+    assert short.short_bodies[0]["parameters"]["speaker_diarization_enabled"] is True
+    assert "vocabulary_id" not in short.short_bodies[0]["parameters"]
+
+    _, long, _, _ = _run(tmp_path, duration=600, storage=RecordingStorage(), hotwords=words)
+    assert long.long_bodies[0]["parameters"]["vocabulary"] == {"祺元": 4, "洛柯": 5}
+    assert long.long_bodies[0]["parameters"]["diarization_enabled"] is True
+    assert "vocabulary_id" not in long.long_bodies[0]["parameters"]
+
+    _, empty_short, _, _ = _run(tmp_path, duration=10, storage=ExplodingStorage(), hotwords=[])
+    assert "vocabulary" not in empty_short.short_bodies[0]["parameters"]
+    _, empty_long, _, _ = _run(tmp_path, duration=600, storage=RecordingStorage(), hotwords=[])
+    assert "vocabulary" not in empty_long.long_bodies[0]["parameters"]
 
 
 def test_long_audio_without_storage_fails_before_asr(tmp_path):

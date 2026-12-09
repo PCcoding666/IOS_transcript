@@ -76,7 +76,13 @@ struct TranscriptionClient {
         let bodyURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("voice-memo-upload-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: bodyURL) }
-        try writeMultipart(audioURL: audioURL, filename: filename, boundary: boundary, to: bodyURL)
+        try writeMultipart(
+            audioURL: audioURL,
+            filename: filename,
+            hotwords: config.hotwords,
+            boundary: boundary,
+            to: bodyURL
+        )
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 60 * 30
@@ -155,7 +161,13 @@ struct TranscriptionClient {
 
     /// Writes the multipart body to disk and copies the recording in 1 MB chunks.
     /// Long Voice Memos can be hundreds of megabytes; they are not held in memory twice.
-    private func writeMultipart(audioURL: URL, filename: String, boundary: String, to destination: URL) throws {
+    private func writeMultipart(
+        audioURL: URL,
+        filename: String,
+        hotwords: [Hotword],
+        boundary: String,
+        to destination: URL
+    ) throws {
         let safeName = filename
             .replacingOccurrences(of: "\"", with: "")
             .replacingOccurrences(of: "\r", with: "")
@@ -176,6 +188,13 @@ struct TranscriptionClient {
             try? input.close()
         }
         var header = Data()
+        if let hotwordData = try hotwordField(hotwords) {
+            header.appendUTF8("--\(boundary)\r\n")
+            header.appendUTF8("Content-Disposition: form-data; name=\"hotwords\"\r\n")
+            header.appendUTF8("Content-Type: application/json; charset=utf-8\r\n\r\n")
+            header.append(hotwordData)
+            header.appendUTF8("\r\n")
+        }
         header.appendUTF8("--\(boundary)\r\n")
         header.appendUTF8("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n")
         header.appendUTF8("Content-Type: application/octet-stream\r\n\r\n")
@@ -192,6 +211,21 @@ struct TranscriptionClient {
             throw TranscriptionClientError.unreadableFile
         }
     }
+
+    private func hotwordField(_ hotwords: [Hotword]) throws -> Data? {
+        guard !hotwords.isEmpty else { return nil }
+        let payload = hotwords.map { HotwordField(text: $0.text, weight: $0.weight) }
+        do {
+            return try JSONEncoder().encode(payload)
+        } catch {
+            throw TranscriptionClientError.server("无法编码热词。")
+        }
+    }
+}
+
+private struct HotwordField: Encodable {
+    var text: String
+    var weight: Int
 }
 
 private extension Data {
