@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from enum import Enum
 
-from app.errors import AsrError, AudioTooLong, ConfigError, InvalidAudio
+from app.errors import AsrError, AudioTooLong, ConfigError, InvalidAudio, NoSpeech, indicates_no_speech
 from app.schemas import Sentence, Transcript
 
 SHORT_MODEL = "qwen-audio-3.1-asr-flash"
@@ -147,6 +147,8 @@ def authorized_headers(api_key: str) -> dict[str, str]:
 
 def parse_flash_response(payload: dict) -> Transcript:
     if payload.get("code") and not payload.get("output"):
+        if indicates_no_speech(payload.get("code"), payload.get("message")):
+            raise NoSpeech(str(payload.get("message") or payload.get("code")))
         raise AsrError(str(payload.get("message") or payload.get("code")))
     output = payload.get("output") or {}
     if not output:

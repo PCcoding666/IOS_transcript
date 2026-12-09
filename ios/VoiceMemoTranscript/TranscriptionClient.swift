@@ -15,6 +15,7 @@ struct RemoteJob: Decodable {
     var transcript: RemoteTranscript?
     var summary: String?
     var error: String?
+    var errorCode: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -26,6 +27,22 @@ struct RemoteJob: Decodable {
         case durationSeconds = "duration_seconds"
         case asrModel = "asr_model"
         case diarizationWarning = "diarization_warning"
+        case errorCode = "error_code"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        status = try container.decode(String.self, forKey: .status)
+        filename = try container.decode(String.self, forKey: .filename)
+        durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        asrModel = try container.decodeIfPresent(String.self, forKey: .asrModel)
+        diarizationWarning = try container.decodeIfPresent(String.self, forKey: .diarizationWarning)
+        transcript = try container.decodeIfPresent(RemoteTranscript.self, forKey: .transcript)
+        summary = try container.decodeIfPresent(String.self, forKey: .summary)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        // Older backends omit error_code. A missing key must not fail the whole job.
+        errorCode = try container.decodeIfPresent(String.self, forKey: .errorCode)
     }
 }
 
@@ -103,7 +120,7 @@ struct TranscriptionClient {
         while true {
             try Task.checkCancellation()
             let job = try await fetch(id: id, config: config)
-            if job.status == "completed" || job.status == "failed" {
+            if job.status == "completed" || job.status == "failed" || job.status == "no_speech" {
                 return job
             }
             if Date() >= deadline {

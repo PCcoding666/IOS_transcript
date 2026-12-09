@@ -17,7 +17,7 @@ from app.asr import (
     parse_flash_response,
     select_route,
 )
-from app.errors import AsrError, AudioTooLong, ConfigError, InvalidAudio
+from app.errors import NO_SPEECH_UPSTREAM, AsrError, AudioTooLong, ConfigError, InvalidAudio, NoSpeech
 
 
 @pytest.mark.parametrize(
@@ -133,6 +133,20 @@ def test_parse_flash_diarized_sentences():
     )
     assert [item.speaker_id for item in transcript.sentences] == [0, 1]
     assert transcript.sentences[1].text == "收到。"
+
+
+def test_parse_flash_no_speech_is_distinct_from_an_empty_transcript_and_a_real_error():
+    with pytest.raises(NoSpeech) as quiet:
+        parse_flash_response({"code": "CLIENT_ERROR", "message": NO_SPEECH_UPSTREAM})
+    assert quiet.value.code == "no_speech"
+
+    with pytest.raises(AsrError) as failed:
+        parse_flash_response({"code": "InvalidParameter", "message": "参数错误"})
+    assert not isinstance(failed.value, NoSpeech)
+
+    empty = parse_flash_response({"output": {"text": "", "sentences": []}})
+    assert empty.text == ""
+    assert empty.sentences == []
 
 
 def test_parse_filetrans_document_reads_speaker_ids():

@@ -70,7 +70,7 @@ struct MemoDetailView: View {
                         UIPasteboard.general.string = summary
                         copied = true
                     }
-                } else if memo.status == .completed {
+                } else if memo.status == .completed || memo.status == .noSpeech {
                     Text("没有生成摘要。")
                         .foregroundStyle(.secondary)
                 } else {
@@ -85,7 +85,7 @@ struct MemoDetailView: View {
                         Text(text)
                             .textSelection(.enabled)
                     } else {
-                        Text(memo.status == .completed ? "没有识别到文字。" : "转写会按说话人分段。")
+                        Text(transcriptPlaceholder(memo.status))
                             .foregroundStyle(.secondary)
                     }
                 } else {
@@ -123,11 +123,27 @@ struct MemoDetailView: View {
                 if let model = memo.asrModel {
                     LabeledContent("模型", value: model)
                 }
-                LabeledContent("状态", value: DisplayText.status(memo.status))
+                LabeledContent {
+                    Text(DisplayText.status(memo.status))
+                        .foregroundStyle(memoStatusColor(memo.status))
+                } label: {
+                    Text("状态")
+                }
             }
         }
         .alert("已拷贝", isPresented: $copied) {
             Button("好", role: .cancel) {}
+        }
+    }
+
+    private func transcriptPlaceholder(_ status: MemoStatus) -> String {
+        switch status {
+        case .completed:
+            return "没有识别到文字。"
+        case .noSpeech:
+            return "没有检测到人声。"
+        case .ready, .uploading, .processing, .failed:
+            return "转写会按说话人分段。"
         }
     }
 

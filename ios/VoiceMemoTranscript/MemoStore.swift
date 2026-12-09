@@ -44,7 +44,7 @@ final class MemoStore: ObservableObject {
                         $0.errorMessage = "任务已中断，请重试。"
                     }
                 }
-            case .ready, .completed, .failed:
+            case .ready, .completed, .failed, .noSpeech:
                 break
             }
         }
@@ -188,10 +188,7 @@ final class MemoStore: ObservableObject {
             return
         } catch {
             if Task.isCancelled { return }
-            update(id) {
-                $0.status = .failed
-                $0.errorMessage = error.localizedDescription
-            }
+            recordRequestFailure(id, error: error)
         }
     }
 
@@ -208,15 +205,16 @@ final class MemoStore: ObservableObject {
                 return
             } catch {
                 if Task.isCancelled { return }
-                self.update(id) {
-                    $0.status = .failed
-                    $0.errorMessage = error.localizedDescription
-                }
+                self.recordRequestFailure(id, error: error)
             }
         }
     }
 
     private func apply(_ job: RemoteJob, to id: UUID) {
+        if DisplayText.isNoSpeech(jobStatus: job.status, errorCode: job.errorCode, message: job.error) {
+            markNoSpeech(id, job: job)
+            return
+        }
         if job.status == "failed" {
             update(id) {
                 $0.status = .failed
@@ -233,6 +231,35 @@ final class MemoStore: ObservableObject {
             memo.diarizationWarning = job.diarizationWarning
             memo.errorMessage = nil
             if let duration = job.durationSeconds {
+                memo.durationSeconds = duration
+            }
+        }
+    }
+
+    private func recordRequestFailure(_ id: UUID, error: Error) {
+        let message = error.localizedDescription
+        if DisplayText.isNoSpeech(jobStatus: "failed", errorCode: nil, message: message) {
+            markNoSpeech(id, job: nil)
+            return
+        }
+        update(id) {
+            $0.status = .failed
+            $0.errorMessage = message
+        }
+    }
+
+    private func markNoSpeech(_ id: UUID, job: RemoteJob?) {
+        update(id) { memo in
+            memo.status = .noSpeech
+            memo.errorMessage = nil
+            memo.summary = nil
+            memo.transcriptText = nil
+            memo.sentences = []
+            memo.asrModel = nil
+            if let warning = job?.diarizationWarning {
+                memo.diarizationWarning = warning
+            }
+            if let duration = job?.durationSeconds {
                 memo.durationSeconds = duration
             }
         }
@@ -270,6 +297,23 @@ final class MemoStore: ObservableObject {
             return
         }
         memos = decoded.sorted { $0.createdAt > $1.createdAt }
+        normalizeStoredNoSpeech()
+    }
+
+    /// Recordings already saved as failed, with the upstream no-speech code, become the neutral state.
+    private func normalizeStoredNoSpeech() {
+        var changed = false
+        for index in memos.indices where memos[index].status == .failed {
+            guard DisplayText.isNoSpeech(jobStatus: "failed", errorCode: nil, message: memos[index].errorMessage) else {
+                continue
+            }
+            memos[index].status = .noSpeech
+            memos[index].errorMessage = nil
+            changed = true
+        }
+        if changed {
+            save()
+        }
     }
 
     private func save() {

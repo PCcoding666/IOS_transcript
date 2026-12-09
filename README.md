@@ -111,6 +111,8 @@ macOS 可用 `brew install ffmpeg`。Ubuntu / Debian 可用 `sudo apt-get instal
 
 上传后马上返回 `202`。转写在服务进程里继续做。App 会轮询直到 `completed` 或 `failed`。任务状态存在内存里，重启后端会丢失进行中的任务。
 
+没有识别到人声时，任务的 `status` 仍是 `failed`，这样只认识 `completed` / `failed` 的旧版 App 会停止轮询，而不会一直等到超时。响应额外带 `error_code`：`no_speech` 表示没有检测到人声，`error` 为「没有检测到人声」。连接失败、拒绝上传和上游报错的 `error_code` 不会是 `no_speech`。新版 App 把这一结果单独显示为中性的「没有检测到人声」，真正的失败仍显示红色「失败」。
+
 5 分钟以内不需要对象存储。更长的录音必须配置 `OBJECT_STORAGE_*`，否则任务会失败并说明缺哪一类配置。
 
 ### 环境变量
