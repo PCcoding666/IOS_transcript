@@ -116,10 +116,11 @@ enum MarkdownDocument {
                   first < last,
                   let language = fenceInfo(parts[first]),
                   isMarkdownFence(language),
-                  isClosingFence(parts[last]) else {
+                  let close = nextClosingFence(parts, after: first),
+                  close == last else {
                 break
             }
-            current = parts[(first + 1)..<last].joined(separator: "\n")
+            current = parts[(first + 1)..<close].joined(separator: "\n")
         }
         return current
     }
@@ -229,7 +230,7 @@ enum MarkdownDocument {
         while index < source.endIndex {
             if source[index] == "\\" {
                 let next = source.index(after: index)
-                if next < source.endIndex {
+                if next < source.endIndex, escapablePunctuation.contains(source[next]) {
                     plain.append(source[next])
                     index = source.index(after: next)
                     continue
@@ -291,6 +292,12 @@ enum MarkdownDocument {
 enum MarkdownParseError: Error {
     case stalled
 }
+
+/// CommonMark ASCII punctuation. A backslash only escapes one of these.
+private let escapablePunctuation: Set<Character> = [
+    "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+    ":", ";", "<", "=", ">", "?", "@", "[", "\\", "]", "^", "_", "`", "{", "|", "}", "~",
+]
 
 struct MarkdownRun: Equatable {
     enum Style: Equatable {

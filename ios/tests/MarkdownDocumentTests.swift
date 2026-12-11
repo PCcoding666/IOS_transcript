@@ -149,6 +149,22 @@ expect(
 )
 
 expect("普通摘要，没有标记。", "p {普通摘要，没有标记。}", "plain text is one paragraph")
+expect("Save to C:\\Users\\Alice", "p {Save to C:\\Users\\Alice}", "backslashes before letters stay")
+expect("\\*not bold\\*", "p {*not bold*}", "escaped asterisks stay literal")
+
+expect(
+    """
+    ```
+    alpha
+    ```
+    **Conclusion**
+    ```
+    beta
+    ```
+    """,
+    "code alpha\np [Conclusion]\ncode beta",
+    "separate code fences stay separate"
+)
 
 check(MarkdownDocument.blocks(in: "好\u{0000}的") == nil, "a null byte falls back instead of parsing")
 check(MarkdownDocument.blocks(in: "")?.isEmpty == true, "empty text has no blocks")
