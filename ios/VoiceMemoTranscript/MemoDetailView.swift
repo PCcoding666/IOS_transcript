@@ -64,9 +64,9 @@ struct MemoDetailView: View {
 
             Section("摘要") {
                 if let summary = memo.summary, !summary.isEmpty {
-                    Text(summary)
-                        .textSelection(.enabled)
+                    MarkdownSummary(markdown: summary)
                     Button("拷贝摘要") {
+                        // The stored summary is Markdown. Copy that, not the rendered text.
                         UIPasteboard.general.string = summary
                         copied = true
                     }

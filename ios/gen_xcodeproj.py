@@ -45,6 +45,8 @@ def main() -> None:
         "Models.swift",
         "AppSettings.swift",
         "TranscriptionClient.swift",
+        "MarkdownDocument.swift",
+        "MarkdownSummary.swift",
     ]
     shared_sources = ["AppGroup.swift", "SharedInbox.swift"]
     ext_sources = ["ShareViewController.swift"]
