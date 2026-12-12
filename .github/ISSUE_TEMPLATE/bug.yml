@@ -1,0 +1,53 @@
+name: 缺陷
+description: 报告不正确的行为或故障
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请不要在标题、正文、日志或截图里粘贴密钥、私钥、账号口令或未脱敏的私人数据。
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现象
+      description: 实际发生了什么？
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 怎样一步步重现？
+      placeholder: |
+        1. 打开 …
+        2. 点击 …
+        3. 看到 …
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望
+      description: 你期望发生什么？
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 环境
+      description: 系统 / 运行方式。例如 macOS 15 / paper，或 ubuntu / CI。
+      placeholder: macOS / paper
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 截图 / 日志摘录
+      description: 可把截图或脱敏后的日志拖到这里。不要包含密钥或私人数据。
+    validations:
+      required: false
