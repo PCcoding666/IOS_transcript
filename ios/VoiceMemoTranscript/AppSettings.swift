@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 struct BackendConfig: Equatable, Sendable {
     var baseURL: String

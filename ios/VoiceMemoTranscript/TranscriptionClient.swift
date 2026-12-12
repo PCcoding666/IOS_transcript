@@ -33,10 +33,13 @@ private struct APIErrorBody: Decodable {
     var message: String
 }
 
-enum TranscriptionClientError: LocalizedError {
+enum TranscriptionClientError: LocalizedError, Sendable {
     case invalidBaseURL
     case unreadableFile
     case server(String)
+    /// `hasAPIMessage` is true when the body was this API's JSON `message`.
+    /// That is a rejection (bad file, too long). A gateway error usually has no message.
+    case http(status: Int, message: String, hasAPIMessage: Bool)
     case undecodable
 
     var errorDescription: String? {
@@ -46,6 +49,8 @@ enum TranscriptionClientError: LocalizedError {
         case .unreadableFile:
             return "无法读取本地录音。"
         case .server(let message):
+            return message
+        case .http(_, let message, _):
             return message
         case .undecodable:
             return "无法解析后端响应。"
@@ -70,19 +75,24 @@ struct TranscriptionClient {
         try validate(data: data, response: response)
     }
 
-    func create(audioURL: URL, filename: String, config: BackendConfig) async throws -> RemoteJob {
+    /// Writes the multipart body to `bodyURL` and returns the POST. The caller
+    /// uploads that file with a background URLSession and must not delete it
+    /// until the task finishes. An empty app token adds no Authorization header.
+    func prepareUpload(audioURL: URL, filename: String, config: BackendConfig, bodyURL: URL) throws -> URLRequest {
         let url = try endpoint("/v1/transcriptions", config: config)
         let boundary = "Boundary-\(UUID().uuidString)"
-        let bodyURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voice-memo-upload-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: bodyURL) }
         try writeMultipart(audioURL: audioURL, filename: filename, boundary: boundary, to: bodyURL)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 60 * 30
+        // Idle timeout. Bytes that keep moving do not hit this. The background
+        // session's resource timeout covers the whole file.
+        request.timeoutInterval = 120
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         applyToken(config, to: &request)
-        let (data, response) = try await session.upload(for: request, fromFile: bodyURL)
+        return request
+    }
+
+    func interpret(data: Data, response: URLResponse) throws -> RemoteJob {
         try validate(data: data, response: response)
         return try decode(data)
     }
@@ -139,9 +149,13 @@ struct TranscriptionClient {
         }
         guard (200 ... 299).contains(http.statusCode) else {
             if let body = try? JSONDecoder().decode(APIErrorBody.self, from: data), !body.message.isEmpty {
-                throw TranscriptionClientError.server(body.message)
+                throw TranscriptionClientError.http(status: http.statusCode, message: body.message, hasAPIMessage: true)
             }
-            throw TranscriptionClientError.server("后端返回 HTTP \(http.statusCode)。")
+            throw TranscriptionClientError.http(
+                status: http.statusCode,
+                message: "后端返回 HTTP \(http.statusCode)。",
+                hasAPIMessage: false
+            )
         }
     }
 
@@ -182,12 +196,17 @@ struct TranscriptionClient {
         do {
             try output.write(contentsOf: header)
             while true {
+                // A cancelled retry or delete should stop between chunks instead of
+                // copying the rest of an hour-long recording.
+                try Task.checkCancellation()
                 guard let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
                 try output.write(contentsOf: chunk)
             }
             var footer = Data()
             footer.appendUTF8("\r\n--\(boundary)--\r\n")
             try output.write(contentsOf: footer)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw TranscriptionClientError.unreadableFile
         }

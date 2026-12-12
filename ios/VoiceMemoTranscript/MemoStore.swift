@@ -1,16 +1,25 @@
 import AVFoundation
-import Foundation
+import UIKit
 
 @MainActor
 final class MemoStore: ObservableObject {
     @Published private(set) var memos: [Memo] = []
     @Published var lastError: String?
     @Published var appGroupWarning: String?
+    @Published private(set) var uploadNotes: [UUID: String] = [:]
+    @Published private(set) var uploadProgress: [UUID: Double] = [:]
 
     private let fileManager = FileManager.default
     private let root: URL
+    private let uploads = BackgroundUploadCenter.shared
     private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var retryTasks: [UUID: Task<Void, Never>] = [:]
+    private var attemptCounts: [UUID: Int] = [:]
+    private var activeTokens: [UUID: String] = [:]
+    private var consumedTokens: Set<String> = []
+    private var backendConfig: BackendConfig?
     private var didResume = false
+    private var didOpenResumeGate = false
     private var isDrainingInbox = false
 
     init(root: URL? = nil) {
@@ -22,32 +31,81 @@ final class MemoStore: ObservableObject {
         }
         try? fileManager.createDirectory(at: self.root, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: audioDirectory, withIntermediateDirectories: true)
+        try? fileManager.createDirectory(at: uploadDirectory, withIntermediateDirectories: true)
+        allowReadWhileLocked(self.root)
+        allowReadWhileLocked(audioDirectory)
+        allowReadWhileLocked(uploadDirectory)
         load()
+        loadAttemptCounts()
     }
 
     func resumeInFlight(config: BackendConfig) {
         guard !didResume else { return }
         didResume = true
-        for memo in memos {
-            switch memo.status {
-            case .uploading:
+        remember(config)
+        cleanupFinishedBodies()
+        uploads.activate()
+        uploads.setHandlers(
+            onEvent: { [weak self] event in
+                // BackgroundUploadCenter calls this on the main queue.
+                self?.handleUploadEvent(event)
+            },
+            onProgress: { [weak self] identity, fraction in
+                Task { @MainActor in
+                    self?.handleProgress(identity, fraction)
+                }
+            }
+        )
+        for memo in memos where memo.status == .processing {
+            if let jobID = memo.remoteJobID {
+                poll(memo.id, jobID: jobID, config: config)
+            } else {
                 update(memo.id) {
                     $0.status = .failed
-                    $0.errorMessage = "上传未完成，请重试。"
+                    $0.errorMessage = "任务已中断，请重试。"
                 }
-            case .processing:
-                if let jobID = memo.remoteJobID {
-                    poll(memo.id, jobID: jobID, config: config)
-                } else {
-                    update(memo.id) {
-                        $0.status = .failed
-                        $0.errorMessage = "任务已中断，请重试。"
-                    }
-                }
-            case .ready, .completed, .failed:
-                break
             }
         }
+        Task { [weak self] in
+            await self?.uploads.waitUntilPendingEventsDelivered(timeout: 2)
+            self?.didOpenResumeGate = true
+            await self?.recoverInterruptedUploads()
+        }
+    }
+
+    /// Called when the scene becomes active again. An upload that died while
+    /// the app was away is started again if attempts remain. A background
+    /// transfer that is still running is left alone.
+    func applicationBecameActive(config: BackendConfig) {
+        remember(config)
+        guard didResume else { return }
+        for memo in memos where memo.status == .processing {
+            if tasks[memo.id] == nil, let jobID = memo.remoteJobID {
+                poll(memo.id, jobID: jobID, config: config)
+            }
+        }
+        guard didOpenResumeGate else { return }
+        Task { [weak self] in
+            await self?.recoverInterruptedUploads()
+        }
+    }
+
+    func activityLine(for memo: Memo) -> String {
+        if memo.status == .uploading || memo.status == .processing,
+           let note = uploadNotes[memo.id], !note.isEmpty {
+            return note
+        }
+        if memo.status == .uploading {
+            if let fraction = uploadProgress[memo.id], fraction >= 0.01 {
+                let percent = min(99, Int((fraction * 100).rounded(.down)))
+                return "正在上传… \(percent)%"
+            }
+            return "正在上传…"
+        }
+        if memo.status == .processing {
+            return "正在转写并生成摘要…"
+        }
+        return ""
     }
 
     func drainInbox(config: BackendConfig) async {
@@ -98,15 +156,35 @@ final class MemoStore: ObservableObject {
 
     func transcribe(_ id: UUID, config: BackendConfig) {
         guard memos.contains(where: { $0.id == id }) else { return }
+        remember(config)
         tasks[id]?.cancel()
-        tasks[id] = Task { [weak self] in
-            await self?.uploadAndPoll(id: id, config: config)
+        tasks[id] = nil
+        retryTasks[id]?.cancel()
+        retryTasks[id] = nil
+        uploadNotes[id] = nil
+        uploadProgress[id] = nil
+        let pending = "pending-\(UUID().uuidString)"
+        activeTokens[id] = pending
+        Task { [weak self] in
+            await self?.uploads.cancel(memoID: id)
+            guard let self, self.activeTokens[id] == pending else { return }
+            self.startUpload(id: id, config: config, resetAttempts: true)
         }
     }
 
     func delete(_ id: UUID) {
         tasks[id]?.cancel()
         tasks[id] = nil
+        retryTasks[id]?.cancel()
+        retryTasks[id] = nil
+        activeTokens[id] = nil
+        uploadNotes[id] = nil
+        uploadProgress[id] = nil
+        clearAttempt(id)
+        cleanupBodies(memoID: id)
+        Task { [weak self] in
+            await self?.uploads.cancel(memoID: id)
+        }
         if let memo = memos.first(where: { $0.id == id }) {
             try? fileManager.removeItem(at: audioURL(for: memo))
         }
@@ -137,6 +215,7 @@ final class MemoStore: ObservableObject {
             try fileManager.removeItem(at: destination)
         }
         try fileManager.copyItem(at: url, to: destination)
+        allowReadWhileLocked(destination)
         let duration = await localDuration(of: destination)
         let memo = Memo(
             id: id,
@@ -159,39 +238,267 @@ final class MemoStore: ObservableObject {
         transcribe(id, config: config)
     }
 
-    private func uploadAndPoll(id: UUID, config: BackendConfig) async {
+    private func startUpload(id: UUID, config: BackendConfig, resetAttempts: Bool) {
         guard let memo = memos.first(where: { $0.id == id }) else { return }
         let audio = audioURL(for: memo)
         guard fileManager.fileExists(atPath: audio.path) else {
+            clearAttempt(id)
+            activeTokens[id] = nil
+            cleanupBodies(memoID: id)
             update(id) {
                 $0.status = .failed
                 $0.errorMessage = "找不到本地录音文件。"
             }
             return
         }
+        guard let next = UploadRetry.nextAttempt(saved: attemptCounts[id] ?? 0, reset: resetAttempts) else {
+            failUpload(id, error: URLError(.networkConnectionLost), attempts: attemptCounts[id] ?? UploadRetry.maxAttempts)
+            return
+        }
+        let token = UUID().uuidString
+        activeTokens[id] = token
+        attemptCounts[id] = next
+        saveAttemptCounts()
+        uploadProgress[id] = nil
+        uploadNotes[id] = next > 1 ? "网络中断，正在重新上传…" : nil
         update(id) {
             $0.status = .uploading
             $0.errorMessage = nil
         }
-        let client = TranscriptionClient()
+        let identity = UploadTaskIdentity(memoID: id, attempt: next, token: token)
+        let filename = memo.audioFilename
+        tasks[id]?.cancel()
+        tasks[id] = Task { [weak self] in
+            await self?.performUpload(identity: identity, audio: audio, filename: filename, config: config)
+        }
+    }
+
+    private func performUpload(
+        identity: UploadTaskIdentity,
+        audio: URL,
+        filename: String,
+        config: BackendConfig
+    ) async {
+        await Task.yield()
+        let lease = BackgroundLease()
+        lease.begin("voice-memo-upload")
+        defer { lease.end() }
+        let bodyURL = uploadBodyURL(memoID: identity.memoID, token: identity.token)
+        // Copying an hour-long recording is synchronous. Do it off the main actor
+        // so the list stays responsive, then hop back before touching the session.
+        let copy = Task.detached {
+            try Self.prepareMultipartBody(
+                audio: audio,
+                filename: filename,
+                config: config,
+                bodyURL: bodyURL
+            )
+        }
         do {
-            let created = try await client.create(audioURL: audio, filename: memo.audioFilename, config: config)
-            if Task.isCancelled { return }
-            update(id) {
-                $0.remoteJobID = created.id
-                $0.status = .processing
+            let request = try await withTaskCancellationHandler {
+                try await copy.value
+            } onCancel: {
+                copy.cancel()
             }
-            let finished = try await client.wait(id: created.id, config: config)
-            if Task.isCancelled { return }
-            apply(finished, to: id)
+            guard !Task.isCancelled, activeTokens[identity.memoID] == identity.token else {
+                try? FileManager.default.removeItem(at: bodyURL)
+                return
+            }
+            uploads.enqueue(request: request, fromFile: bodyURL, identity: identity)
         } catch is CancellationError {
-            return
+            try? FileManager.default.removeItem(at: bodyURL)
         } catch {
-            if Task.isCancelled { return }
-            update(id) {
-                $0.status = .failed
-                $0.errorMessage = error.localizedDescription
+            try? FileManager.default.removeItem(at: bodyURL)
+            guard activeTokens[identity.memoID] == identity.token else { return }
+            handleUploadFailure(id: identity.memoID, attempt: identity.attempt, error: error, config: config)
+        }
+    }
+
+    /// Builds the multipart file away from the main actor. Safe to call from a detached task.
+    nonisolated private static func prepareMultipartBody(
+        audio: URL,
+        filename: String,
+        config: BackendConfig,
+        bodyURL: URL
+    ) throws -> URLRequest {
+        try? FileManager.default.removeItem(at: bodyURL)
+        protectForBackgroundRead(audio)
+        let request = try TranscriptionClient().prepareUpload(
+            audioURL: audio,
+            filename: filename,
+            config: config,
+            bodyURL: bodyURL
+        )
+        protectForBackgroundRead(bodyURL)
+        return request
+    }
+
+    nonisolated private static func protectForBackgroundRead(_ url: URL) {
+        // Default Complete protection cannot be read by nsurlsessiond after the
+        // phone locks. Complete-until-first-unlock stays readable after the
+        // first unlock since boot.
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path
+        )
+    }
+
+    private func recoverInterruptedUploads() async {
+        guard let config = backendConfig else { return }
+        let running = await uploads.runningIdentities()
+        // Let a completion that arrived while we were listing tasks update
+        // status before a second upload is started.
+        await Task.yield()
+        var runningIDs = Set<UUID>()
+        for identity in running {
+            runningIDs.insert(identity.memoID)
+            if activeTokens[identity.memoID] == nil {
+                activeTokens[identity.memoID] = identity.token
             }
+        }
+        for memo in memos where memo.status == .uploading {
+            if runningIDs.contains(memo.id) { continue }
+            if activeTokens[memo.id] != nil { continue }
+            if retryTasks[memo.id] != nil { continue }
+            startUpload(id: memo.id, config: config, resetAttempts: false)
+        }
+    }
+
+    private func handleUploadEvent(_ event: UploadEvent) {
+        let id = event.identity.memoID
+        guard memos.contains(where: { $0.id == id }) else {
+            uploads.dropPersisted(token: event.identity.token)
+            cleanupBodies(memoID: id)
+            return
+        }
+        guard let config = backendConfig else { return }
+        uploads.dropPersisted(token: event.identity.token)
+        let statusIsUploading = memos.first(where: { $0.id == id })?.status == .uploading
+        guard UploadRetry.shouldAcceptUploadResult(
+            activeToken: activeTokens[id],
+            eventToken: event.identity.token,
+            statusIsUploading: statusIsUploading,
+            savedAttempt: attemptCounts[id],
+            eventAttempt: event.identity.attempt
+        ) else { return }
+        guard consumedTokens.insert(event.identity.token).inserted else { return }
+
+        switch event.result {
+        case .response(let status, let data):
+            guard let url = URL(string: "https://upload.invalid/v1/transcriptions"),
+                  let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else {
+                handleUploadFailure(
+                    id: id,
+                    attempt: event.identity.attempt,
+                    error: TranscriptionClientError.server("没有收到 HTTP 响应。"),
+                    config: config
+                )
+                return
+            }
+            do {
+                let job = try TranscriptionClient().interpret(data: data, response: response)
+                acceptJob(job, id: id, config: config)
+            } catch {
+                handleUploadFailure(id: id, attempt: event.identity.attempt, error: error, config: config)
+            }
+        case .transport(let code):
+            handleUploadFailure(
+                id: id,
+                attempt: event.identity.attempt,
+                error: URLError(URLError.Code(rawValue: code)),
+                config: config
+            )
+        case .message(let text):
+            handleUploadFailure(
+                id: id,
+                attempt: event.identity.attempt,
+                error: TranscriptionClientError.server(text),
+                config: config
+            )
+        }
+    }
+
+    private func handleProgress(_ identity: UploadTaskIdentity, _ fraction: Double) {
+        let id = identity.memoID
+        let statusIsUploading = memos.first(where: { $0.id == id })?.status == .uploading
+        guard UploadRetry.shouldAcceptUploadResult(
+            activeToken: activeTokens[id],
+            eventToken: identity.token,
+            statusIsUploading: statusIsUploading,
+            savedAttempt: attemptCounts[id],
+            eventAttempt: identity.attempt
+        ) else { return }
+        if fraction >= 0.01 {
+            uploadNotes[id] = nil
+        }
+        let previous = uploadProgress[id] ?? -1
+        guard Int((previous * 100).rounded(.down)) != Int((fraction * 100).rounded(.down)) else { return }
+        uploadProgress[id] = fraction
+    }
+
+    private func acceptJob(_ job: RemoteJob, id: UUID, config: BackendConfig) {
+        activeTokens[id] = nil
+        uploadNotes[id] = nil
+        uploadProgress[id] = nil
+        retryTasks[id]?.cancel()
+        retryTasks[id] = nil
+        clearAttempt(id)
+        cleanupBodies(memoID: id)
+        update(id) {
+            $0.remoteJobID = job.id
+            $0.status = .processing
+            $0.errorMessage = nil
+        }
+        poll(id, jobID: job.id, config: config)
+    }
+
+    private func handleUploadFailure(id: UUID, attempt: Int, error: Error, config: BackendConfig) {
+        guard memos.contains(where: { $0.id == id }) else { return }
+        switch UploadRetry.decision(failedAttempt: attempt, error: error) {
+        case .fail:
+            failUpload(id, error: error, attempts: attempt)
+        case .retry(let delay):
+            uploadProgress[id] = nil
+            uploadNotes[id] = "网络中断，正在重新上传…"
+            cleanupBodies(memoID: id)
+            scheduleRetry(id: id, after: delay, config: config)
+        }
+    }
+
+    private func scheduleRetry(id: UUID, after delay: TimeInterval, config: BackendConfig) {
+        retryTasks[id]?.cancel()
+        activeTokens[id] = nil
+        retryTasks[id] = Task { [weak self] in
+            let lease = BackgroundLease()
+            lease.begin("voice-memo-retry")
+            defer { lease.end() }
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard let self else { return }
+            guard self.memos.first(where: { $0.id == id })?.status == .uploading else {
+                self.retryTasks[id] = nil
+                return
+            }
+            let configNow = self.backendConfig ?? config
+            self.startUpload(id: id, config: configNow, resetAttempts: false)
+            self.retryTasks[id] = nil
+        }
+    }
+
+    private func failUpload(_ id: UUID, error: Error, attempts: Int) {
+        activeTokens[id] = nil
+        uploadNotes[id] = nil
+        uploadProgress[id] = nil
+        retryTasks[id]?.cancel()
+        retryTasks[id] = nil
+        clearAttempt(id)
+        cleanupBodies(memoID: id)
+        update(id) {
+            $0.status = .failed
+            $0.errorMessage = UploadRetry.message(for: error, failedAttempts: attempts)
         }
     }
 
@@ -200,20 +507,60 @@ final class MemoStore: ObservableObject {
         tasks[id] = Task { [weak self] in
             guard let self else { return }
             let client = TranscriptionClient()
-            do {
-                let finished = try await client.wait(id: jobID, config: config)
-                if Task.isCancelled { return }
-                self.apply(finished, to: id)
-            } catch is CancellationError {
-                return
-            } catch {
-                if Task.isCancelled { return }
-                self.update(id) {
-                    $0.status = .failed
-                    $0.errorMessage = error.localizedDescription
+            var failedAttempts = 0
+            while !Task.isCancelled {
+                do {
+                    let finished = try await client.wait(id: jobID, config: config)
+                    if Task.isCancelled { return }
+                    self.uploadNotes[id] = nil
+                    self.apply(finished, to: id)
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    let active = UIApplication.shared.applicationState == .active
+                    if !UploadRetry.shouldCountFailure(isApplicationActive: active, error: error) {
+                        self.uploadNotes[id] = "网络中断，正在重新连接…"
+                        await self.waitUntilForeground()
+                        if Task.isCancelled { return }
+                        continue
+                    }
+                    failedAttempts += 1
+                    switch UploadRetry.decision(failedAttempt: failedAttempts, error: error) {
+                    case .fail:
+                        self.uploadNotes[id] = nil
+                        self.update(id) {
+                            $0.status = .failed
+                            $0.errorMessage = UploadRetry.message(for: error, failedAttempts: failedAttempts)
+                        }
+                        return
+                    case .retry(let delay):
+                        self.uploadNotes[id] = "网络中断，正在重新连接…"
+                        do {
+                            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        } catch {
+                            return
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private func waitUntilForeground() async {
+        while UIApplication.shared.applicationState != .active {
+            if Task.isCancelled { return }
+            do {
+                try await Task.sleep(nanoseconds: 500_000_000)
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func remember(_ config: BackendConfig) {
+        backendConfig = config
     }
 
     private func apply(_ job: RemoteJob, to id: UUID) {
@@ -252,6 +599,75 @@ final class MemoStore: ObservableObject {
         return seconds
     }
 
+    private func allowReadWhileLocked(_ url: URL) {
+        Self.protectForBackgroundRead(url)
+    }
+
+    private var uploadDirectory: URL {
+        root.appendingPathComponent("Uploads", isDirectory: true)
+    }
+
+    private func uploadBodyURL(memoID: UUID, token: String) -> URL {
+        uploadDirectory.appendingPathComponent("\(memoID.uuidString)-\(token).multipart")
+    }
+
+    private var attemptURL: URL {
+        root.appendingPathComponent("upload-attempts.json")
+    }
+
+    private func loadAttemptCounts() {
+        guard let data = try? Data(contentsOf: attemptURL),
+              let decoded = try? JSONCoding.decoder.decode([String: Int].self, from: data) else {
+            return
+        }
+        let uploading = Set(memos.filter { $0.status == .uploading }.map(\.id))
+        var kept: [UUID: Int] = [:]
+        for (key, value) in decoded {
+            guard let id = UUID(uuidString: key), value > 0, uploading.contains(id) else { continue }
+            kept[id] = value
+        }
+        attemptCounts = kept
+    }
+
+    private func saveAttemptCounts() {
+        var raw: [String: Int] = [:]
+        for (id, count) in attemptCounts where count > 0 {
+            raw[id.uuidString] = count
+        }
+        guard let data = try? JSONCoding.encoder.encode(raw) else { return }
+        try? data.write(to: attemptURL, options: .atomic)
+    }
+
+    private func clearAttempt(_ id: UUID) {
+        guard attemptCounts.removeValue(forKey: id) != nil else { return }
+        saveAttemptCounts()
+    }
+
+    private func cleanupFinishedBodies() {
+        let uploading = Set(memos.filter { $0.status == .uploading }.map(\.id.uuidString))
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: uploadDirectory,
+            includingPropertiesForKeys: nil
+        ) else { return }
+        for file in files where file.lastPathComponent.hasSuffix(".multipart") {
+            let keep = uploading.contains { file.lastPathComponent.hasPrefix($0) }
+            if !keep {
+                try? fileManager.removeItem(at: file)
+            }
+        }
+    }
+
+    private func cleanupBodies(memoID: UUID) {
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: uploadDirectory,
+            includingPropertiesForKeys: nil
+        ) else { return }
+        let prefix = memoID.uuidString
+        for file in files where file.lastPathComponent.hasPrefix(prefix) {
+            try? fileManager.removeItem(at: file)
+        }
+    }
+
     private var audioDirectory: URL {
         root.appendingPathComponent("Audio", isDirectory: true)
     }
@@ -279,5 +695,26 @@ final class MemoStore: ObservableObject {
         } catch {
             lastError = "无法保存列表。"
         }
+    }
+}
+
+/// Keeps the process awake long enough to hand the next file to nsurlsessiond.
+/// Call `begin` and `end` on the main thread. The expiration handler is also
+/// delivered there.
+private final class BackgroundLease {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    func begin(_ name: String) {
+        guard id == .invalid else { return }
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            self?.end()
+        }
+    }
+
+    func end() {
+        let current = id
+        guard current != .invalid else { return }
+        id = .invalid
+        UIApplication.shared.endBackgroundTask(current)
     }
 }

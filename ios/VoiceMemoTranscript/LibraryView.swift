@@ -69,6 +69,7 @@ struct LibraryView: View {
             }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
+                store.applicationBecameActive(config: settings.backend)
                 Task { await store.drainInbox(config: settings.backend) }
             }
         }
