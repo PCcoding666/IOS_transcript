@@ -21,6 +21,7 @@ jobs:
           swiftc -swift-version 5 -parse-as-library -o /tmp/upload-retry-tests \
             -framework Combine \
             VoiceMemoTranscript/AppSettings.swift \
+            VoiceMemoTranscript/Models.swift \
             VoiceMemoTranscript/TranscriptionClient.swift \
             VoiceMemoTranscript/UploadRetry.swift \
             VoiceMemoTranscript/BackgroundUploadCenter.swift \

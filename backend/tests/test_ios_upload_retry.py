@@ -54,6 +54,8 @@ def test_upload_uses_a_background_session_and_bounded_retries():
         assert name in pbx
 
     assert "UIBackgroundModes" not in (IOS / "VoiceMemoTranscript/Info.plist").read_text(encoding="utf-8")
+    workflow = (ROOT / ".github/workflows/ios.yml").read_text(encoding="utf-8")
+    assert "VoiceMemoTranscript/Models.swift" in workflow
 
 
 def test_upload_retry_swift_tests_when_swiftc_is_available():
@@ -63,6 +65,7 @@ def test_upload_retry_swift_tests_when_swiftc_is_available():
     binary = Path("/tmp/upload-retry-tests")
     sources = [
         "VoiceMemoTranscript/AppSettings.swift",
+        "VoiceMemoTranscript/Models.swift",
         "VoiceMemoTranscript/TranscriptionClient.swift",
         "VoiceMemoTranscript/UploadRetry.swift",
         "VoiceMemoTranscript/BackgroundUploadCenter.swift",
