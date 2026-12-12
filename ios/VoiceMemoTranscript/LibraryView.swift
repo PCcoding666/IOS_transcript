@@ -157,7 +157,8 @@ private struct MemoRow: View {
                     Text(DisplayText.duration(duration))
                 }
                 Text(DisplayText.status(memo.status))
-                    .foregroundStyle(statusColor)
+                    .foregroundStyle(memoStatusColor(memo.status))
+                    .layoutPriority(1)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -165,13 +166,13 @@ private struct MemoRow: View {
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
     }
+}
 
-    private var statusColor: Color {
-        switch memo.status {
-        case .completed: return .green
-        case .failed: return .red
-        case .uploading, .processing: return .blue
-        case .ready: return .secondary
-        }
+func memoStatusColor(_ status: MemoStatus) -> Color {
+    switch status {
+    case .completed: return .green
+    case .failed: return .red
+    case .uploading, .processing: return .blue
+    case .noSpeech, .ready: return .secondary
     }
 }

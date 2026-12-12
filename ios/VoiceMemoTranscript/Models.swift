@@ -11,6 +11,7 @@ enum MemoStatus: String, Codable {
     case processing
     case completed
     case failed
+    case noSpeech
 }
 
 struct TranscriptSentence: Codable, Hashable, Identifiable {
@@ -76,7 +77,20 @@ enum DisplayText {
         case .processing: return "转写中"
         case .completed: return "完成"
         case .failed: return "失败"
+        case .noSpeech: return "没有检测到人声"
         }
+    }
+
+    /// No-speech is an empty recognition result. Real request and backend failures stay `.failed`.
+    static func isNoSpeech(jobStatus: String, errorCode: String?, message: String?) -> Bool {
+        if jobStatus == "no_speech" || errorCode == "no_speech" {
+            return true
+        }
+        guard jobStatus == "failed", let message else { return false }
+        if message.contains("ASR_RESPONSE_HAVE_NO_WORDS") {
+            return true
+        }
+        return message == "没有检测到人声" || message == "没有检测到人声。"
     }
 
     static func source(_ source: MemoSource) -> String {
