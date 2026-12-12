@@ -4,6 +4,7 @@ These checks run on the backend runner too, so a foreground upload or an
 unbounded retry cannot land without a failing test.
 """
 
+import platform
 import shutil
 import subprocess
 from pathlib import Path
@@ -59,6 +60,10 @@ def test_upload_uses_a_background_session_and_bounded_retries():
 
 
 def test_upload_retry_swift_tests_when_swiftc_is_available():
+    # Ubuntu CI has a Linux swiftc with no Combine or background URLSession.
+    # The macOS iOS workflow is what compiles and runs these tests.
+    if platform.system() != "Darwin":
+        pytest.skip("Apple swiftc is required; the iOS workflow compiles these tests")
     swiftc = shutil.which("swiftc")
     if swiftc is None:
         pytest.skip("swiftc is not installed; the iOS workflow compiles these tests")
