@@ -94,7 +94,11 @@ final class AppSettings: ObservableObject {
     }
 
     func removeHotwords(at offsets: IndexSet) {
-        hotwords.remove(atOffsets: offsets)
+        // remove(atOffsets:) is a SwiftUI helper. This file is also compiled
+        // by the upload-retry test, which does not import SwiftUI.
+        hotwords = hotwords.enumerated().compactMap { offset, word in
+            offsets.contains(offset) ? nil : word
+        }
     }
 
     @discardableResult
