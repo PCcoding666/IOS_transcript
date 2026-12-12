@@ -19,7 +19,7 @@ from app.asr import (
     parse_flash_response,
 )
 from app.config import Settings
-from app.errors import AppError, AsrError, SummaryError
+from app.errors import NO_SPEECH_UPSTREAM, AppError, AsrError, NoSpeech, SummaryError, indicates_no_speech
 from app.schemas import Transcript
 from app.summary import assert_text_only_summary_request, extract_summary_text
 
@@ -71,7 +71,7 @@ class DashScopeAsrClient:
             if status == "SUCCEEDED":
                 return _transcription_url(output)
             if status in {"FAILED", "CANCELED", "UNKNOWN"}:
-                raise AsrError(str(output.get("message") or output.get("code") or status))
+                _raise_asr_outcome(output.get("code"), output.get("message"), str(status))
             if time.monotonic() >= deadline:
                 raise AsrError("长音频转写超时。")
             self._sleep(self._settings.filetrans_poll_interval_seconds)
@@ -106,12 +106,33 @@ def _transcription_url(output: dict) -> str:
             return str(item["transcription_url"])
     failed = next((item for item in results if item.get("subtask_status") == "FAILED"), None)
     if failed:
-        raise AsrError(str(failed.get("message") or failed.get("code") or "长音频子任务失败"))
+        _raise_asr_outcome(failed.get("code"), failed.get("message"), "长音频子任务失败")
     raise AsrError("长音频任务没有 transcription_url。")
 
 
+def _raise_asr_outcome(code: object, message: object, fallback: str) -> None:
+    if indicates_no_speech(code, message):
+        raise NoSpeech(str(message or code or NO_SPEECH_UPSTREAM))
+    raise AsrError(str(message or code or fallback))
+
+
+def _json_dict(response: httpx.Response) -> dict:
+    try:
+        payload = response.json()
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 def _raise_for_asr(response: httpx.Response) -> None:
-    _raise_for_status(response, AsrError)
+    if response.status_code < 400:
+        return
+    payload = _json_dict(response)
+    output = payload.get("output") if isinstance(payload.get("output"), dict) else {}
+    if indicates_no_speech(payload.get("code"), payload.get("message"), output.get("code"), output.get("message")):
+        upstream = payload.get("message") or output.get("message") or payload.get("code") or NO_SPEECH_UPSTREAM
+        raise NoSpeech(str(upstream))
+    raise AsrError(_response_message(response))
 
 
 def _raise_for_status(response: httpx.Response, error_type: type[AppError]) -> None:

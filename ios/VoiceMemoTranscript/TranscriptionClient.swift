@@ -15,6 +15,7 @@ struct RemoteJob: Decodable {
     var transcript: RemoteTranscript?
     var summary: String?
     var error: String?
+    var errorCode: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -26,6 +27,22 @@ struct RemoteJob: Decodable {
         case durationSeconds = "duration_seconds"
         case asrModel = "asr_model"
         case diarizationWarning = "diarization_warning"
+        case errorCode = "error_code"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        status = try container.decode(String.self, forKey: .status)
+        filename = try container.decode(String.self, forKey: .filename)
+        durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        asrModel = try container.decodeIfPresent(String.self, forKey: .asrModel)
+        diarizationWarning = try container.decodeIfPresent(String.self, forKey: .diarizationWarning)
+        transcript = try container.decodeIfPresent(RemoteTranscript.self, forKey: .transcript)
+        summary = try container.decodeIfPresent(String.self, forKey: .summary)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        // Older backends omit error_code. A missing key must not fail the whole job.
+        errorCode = try container.decodeIfPresent(String.self, forKey: .errorCode)
     }
 }
 
@@ -81,7 +98,13 @@ struct TranscriptionClient {
     func prepareUpload(audioURL: URL, filename: String, config: BackendConfig, bodyURL: URL) throws -> URLRequest {
         let url = try endpoint("/v1/transcriptions", config: config)
         let boundary = "Boundary-\(UUID().uuidString)"
-        try writeMultipart(audioURL: audioURL, filename: filename, boundary: boundary, to: bodyURL)
+        try writeMultipart(
+            audioURL: audioURL,
+            filename: filename,
+            hotwords: config.hotwords,
+            boundary: boundary,
+            to: bodyURL
+        )
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         // Idle timeout. Bytes that keep moving do not hit this. The background
@@ -113,7 +136,7 @@ struct TranscriptionClient {
         while true {
             try Task.checkCancellation()
             let job = try await fetch(id: id, config: config)
-            if job.status == "completed" || job.status == "failed" {
+            if job.status == "completed" || job.status == "failed" || job.status == "no_speech" {
                 return job
             }
             if Date() >= deadline {
@@ -169,7 +192,13 @@ struct TranscriptionClient {
 
     /// Writes the multipart body to disk and copies the recording in 1 MB chunks.
     /// Long Voice Memos can be hundreds of megabytes; they are not held in memory twice.
-    private func writeMultipart(audioURL: URL, filename: String, boundary: String, to destination: URL) throws {
+    private func writeMultipart(
+        audioURL: URL,
+        filename: String,
+        hotwords: [Hotword],
+        boundary: String,
+        to destination: URL
+    ) throws {
         let safeName = filename
             .replacingOccurrences(of: "\"", with: "")
             .replacingOccurrences(of: "\r", with: "")
@@ -190,6 +219,13 @@ struct TranscriptionClient {
             try? input.close()
         }
         var header = Data()
+        if let hotwordData = try hotwordField(hotwords) {
+            header.appendUTF8("--\(boundary)\r\n")
+            header.appendUTF8("Content-Disposition: form-data; name=\"hotwords\"\r\n")
+            header.appendUTF8("Content-Type: application/json; charset=utf-8\r\n\r\n")
+            header.append(hotwordData)
+            header.appendUTF8("\r\n")
+        }
         header.appendUTF8("--\(boundary)\r\n")
         header.appendUTF8("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n")
         header.appendUTF8("Content-Type: application/octet-stream\r\n\r\n")
@@ -211,6 +247,21 @@ struct TranscriptionClient {
             throw TranscriptionClientError.unreadableFile
         }
     }
+
+    private func hotwordField(_ hotwords: [Hotword]) throws -> Data? {
+        guard !hotwords.isEmpty else { return nil }
+        let payload = hotwords.map { HotwordField(text: $0.text, weight: $0.weight) }
+        do {
+            return try JSONEncoder().encode(payload)
+        } catch {
+            throw TranscriptionClientError.server("无法编码热词。")
+        }
+    }
+}
+
+private struct HotwordField: Encodable {
+    var text: String
+    var weight: Int
 }
 
 private extension Data {

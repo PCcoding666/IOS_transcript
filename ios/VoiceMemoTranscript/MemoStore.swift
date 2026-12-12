@@ -496,6 +496,10 @@ final class MemoStore: ObservableObject {
         retryTasks[id] = nil
         clearAttempt(id)
         cleanupBodies(memoID: id)
+        if DisplayText.isNoSpeech(jobStatus: "failed", errorCode: nil, message: error.localizedDescription) {
+            markNoSpeech(id, job: nil)
+            return
+        }
         update(id) {
             $0.status = .failed
             $0.errorMessage = UploadRetry.message(for: error, failedAttempts: attempts)
@@ -530,9 +534,17 @@ final class MemoStore: ObservableObject {
                     switch UploadRetry.decision(failedAttempt: failedAttempts, error: error) {
                     case .fail:
                         self.uploadNotes[id] = nil
-                        self.update(id) {
-                            $0.status = .failed
-                            $0.errorMessage = UploadRetry.message(for: error, failedAttempts: failedAttempts)
+                        if DisplayText.isNoSpeech(
+                            jobStatus: "failed",
+                            errorCode: nil,
+                            message: error.localizedDescription
+                        ) {
+                            self.markNoSpeech(id, job: nil)
+                        } else {
+                            self.update(id) {
+                                $0.status = .failed
+                                $0.errorMessage = UploadRetry.message(for: error, failedAttempts: failedAttempts)
+                            }
                         }
                         return
                     case .retry(let delay):
@@ -564,6 +576,10 @@ final class MemoStore: ObservableObject {
     }
 
     private func apply(_ job: RemoteJob, to id: UUID) {
+        if DisplayText.isNoSpeech(jobStatus: job.status, errorCode: job.errorCode, message: job.error) {
+            markNoSpeech(id, job: job)
+            return
+        }
         if job.status == "failed" {
             update(id) {
                 $0.status = .failed
@@ -580,6 +596,23 @@ final class MemoStore: ObservableObject {
             memo.diarizationWarning = job.diarizationWarning
             memo.errorMessage = nil
             if let duration = job.durationSeconds {
+                memo.durationSeconds = duration
+            }
+        }
+    }
+
+    private func markNoSpeech(_ id: UUID, job: RemoteJob?) {
+        update(id) { memo in
+            memo.status = .noSpeech
+            memo.errorMessage = nil
+            memo.summary = nil
+            memo.transcriptText = nil
+            memo.sentences = []
+            memo.asrModel = nil
+            if let warning = job?.diarizationWarning {
+                memo.diarizationWarning = warning
+            }
+            if let duration = job?.durationSeconds {
                 memo.durationSeconds = duration
             }
         }
@@ -686,6 +719,23 @@ final class MemoStore: ObservableObject {
             return
         }
         memos = decoded.sorted { $0.createdAt > $1.createdAt }
+        normalizeStoredNoSpeech()
+    }
+
+    /// Recordings already saved as failed, with the upstream no-speech code, become the neutral state.
+    private func normalizeStoredNoSpeech() {
+        var changed = false
+        for index in memos.indices where memos[index].status == .failed {
+            guard DisplayText.isNoSpeech(jobStatus: "failed", errorCode: nil, message: memos[index].errorMessage) else {
+                continue
+            }
+            memos[index].status = .noSpeech
+            memos[index].errorMessage = nil
+            changed = true
+        }
+        if changed {
+            save()
+        }
     }
 
     private func save() {

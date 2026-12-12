@@ -1,3 +1,9 @@
+# Bailian / DashScope uses this when recognition finished and the audio had no words.
+# It is an empty result, not a transport or request failure.
+NO_SPEECH_UPSTREAM = "ASR_RESPONSE_HAVE_NO_WORDS"
+NO_SPEECH_MESSAGE = "没有检测到人声"
+
+
 class AppError(Exception):
     status = 400
     code = "error"
@@ -7,8 +13,21 @@ class AppError(Exception):
         self.message = message
 
 
+def indicates_no_speech(*values: object) -> bool:
+    for value in values:
+        if value is None:
+            continue
+        if NO_SPEECH_UPSTREAM in str(value):
+            return True
+    return False
+
+
 class InvalidAudio(AppError):
     code = "invalid_audio"
+
+
+class InvalidHotwords(AppError):
+    code = "invalid_hotwords"
 
 
 class AudioTooLong(AppError):
@@ -43,6 +62,16 @@ class NotFound(AppError):
 class AsrError(AppError):
     status = 502
     code = "asr"
+
+
+class NoSpeech(AppError):
+    """ASR accepted the audio and found no recognizable speech."""
+
+    code = "no_speech"
+
+    def __init__(self, upstream: str = NO_SPEECH_UPSTREAM):
+        super().__init__(NO_SPEECH_MESSAGE)
+        self.upstream = upstream
 
 
 class SummaryError(AppError):

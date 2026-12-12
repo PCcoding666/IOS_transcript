@@ -47,6 +47,8 @@ def main() -> None:
         "TranscriptionClient.swift",
         "UploadRetry.swift",
         "BackgroundUploadCenter.swift",
+        "MarkdownDocument.swift",
+        "MarkdownSummary.swift",
     ]
     shared_sources = ["AppGroup.swift", "SharedInbox.swift"]
     ext_sources = ["ShareViewController.swift"]

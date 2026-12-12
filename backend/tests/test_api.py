@@ -1,16 +1,18 @@
+import json
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app.asr import SHORT_MODEL
-from app.errors import InvalidAudio
+from app.errors import NO_SPEECH_MESSAGE, NO_SPEECH_UPSTREAM, AsrError, InvalidAudio, NoSpeech
 from app.jobs import JobStore, process_job
 from app.main import MAX_UPLOAD_BYTES, create_app
 from app.schemas import Sentence, Transcript
 from tests.support import settings
 
 
-def _processor(job_id, source, _settings, store):
+def _processor(job_id, source, _settings, store, hotwords=None):
     store.update(
         job_id,
         status="completed",
@@ -95,6 +97,7 @@ def test_process_job_surfaces_known_errors_and_hides_unexpected_ones(tmp_path, m
     process_job(job.id, source, config, store, http=httpx.Client())
     assert store.get(job.id).status == "failed"
     assert store.get(job.id).error == "无法读取音频。"
+    assert store.get(job.id).error_code == "invalid_audio"
     assert not source.exists()
 
     source.write_bytes(b"audio")
@@ -106,7 +109,110 @@ def test_process_job_surfaces_known_errors_and_hides_unexpected_ones(tmp_path, m
     monkeypatch.setattr("app.jobs.transcribe", crash)
     process_job(other.id, source, config, store, http=httpx.Client())
     assert store.get(other.id).error == "转写失败。请查看后端日志。"
+    assert store.get(other.id).error_code is None
     assert "socket down" not in store.get(other.id).error
+
+
+def test_no_speech_is_not_a_generic_failure(tmp_path, monkeypatch):
+    store = JobStore()
+    config = settings(tmp_path)
+
+    def finish(name, error):
+        source = tmp_path / name
+        source.write_bytes(b"audio")
+        job = store.create(name)
+
+        def explode(*_args, **_kwargs):
+            raise error
+
+        monkeypatch.setattr("app.jobs.transcribe", explode)
+        process_job(job.id, source, config, store, http=httpx.Client())
+        return store.get(job.id)
+
+    quiet = finish("quiet.m4a", NoSpeech(NO_SPEECH_UPSTREAM))
+    assert quiet.status == "failed"
+    assert quiet.error_code == "no_speech"
+    assert quiet.error == NO_SPEECH_MESSAGE
+    assert quiet.transcript is None
+
+    raw = finish("raw.m4a", AsrError(NO_SPEECH_UPSTREAM))
+    assert raw.error_code == "no_speech"
+    assert raw.error == NO_SPEECH_MESSAGE
+
+    down = finish("down.m4a", AsrError("上游请求失败（HTTP 502）。"))
+    assert down.status == "failed"
+    assert down.error_code == "asr"
+    assert down.error == "上游请求失败（HTTP 502）。"
+
+
+def test_job_json_exposes_no_speech_code(tmp_path, monkeypatch):
+    def quiet(*_args, **_kwargs):
+        raise NoSpeech(NO_SPEECH_UPSTREAM)
+
+    monkeypatch.setattr("app.jobs.transcribe", quiet)
+    client = _client(tmp_path, processor=process_job)
+    created = client.post(
+        "/v1/transcriptions",
+        files={"file": ("录音.m4a", b"not-really-audio", "audio/mp4")},
+    )
+    assert created.status_code == 202
+    body = client.get(f"/v1/transcriptions/{created.json()['id']}").json()
+    assert body["status"] == "failed"
+    assert body["error_code"] == "no_speech"
+    assert body["error"] == NO_SPEECH_MESSAGE
+    assert body["transcript"] is None
+
+    def outage(*_args, **_kwargs):
+        raise AsrError("上游请求失败（HTTP 503）。")
+
+    monkeypatch.setattr("app.jobs.transcribe", outage)
+    failed = client.post(
+        "/v1/transcriptions",
+        files={"file": ("录音.m4a", b"not-really-audio", "audio/mp4")},
+    )
+    failed_body = client.get(f"/v1/transcriptions/{failed.json()['id']}").json()
+    assert failed_body["status"] == "failed"
+    assert failed_body["error_code"] == "asr"
+    assert failed_body["error"] == "上游请求失败（HTTP 503）。"
+
+
+def test_hotwords_are_optional_and_forwarded_without_a_token(tmp_path):
+    seen = []
+
+    def processor(job_id, source, _settings, store, hotwords=None):
+        seen.append(hotwords)
+        _processor(job_id, source, _settings, store)
+
+    client = _client(tmp_path, processor=processor)
+    missing = client.post("/v1/transcriptions", files={"file": ("a.m4a", b"abc", "audio/mp4")})
+    assert missing.status_code == 202
+    assert seen[-1] == []
+
+    blank = client.post(
+        "/v1/transcriptions",
+        data={"hotwords": "[]"},
+        files={"file": ("a.m4a", b"abc", "audio/mp4")},
+    )
+    assert blank.status_code == 202
+    assert seen[-1] == []
+
+    payload = json.dumps([{"text": "祺元", "weight": 5}, "洛柯"], ensure_ascii=False)
+    sent = client.post(
+        "/v1/transcriptions",
+        data={"hotwords": payload},
+        files={"file": ("a.m4a", b"abc", "audio/mp4")},
+    )
+    assert sent.status_code == 202
+    assert [(word.text, word.weight) for word in seen[-1]] == [("祺元", 5), ("洛柯", 4)]
+
+    rejected = client.post(
+        "/v1/transcriptions",
+        data={"hotwords": json.dumps([{"text": "祺元", "weight": 9}])},
+        files={"file": ("a.m4a", b"abc", "audio/mp4")},
+    )
+    assert rejected.status_code == 400
+    assert rejected.json()["code"] == "invalid_hotwords"
+    assert len(seen) == 3
 
 
 def test_object_url_helpers(tmp_path):

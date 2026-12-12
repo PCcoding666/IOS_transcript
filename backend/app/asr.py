@@ -3,12 +3,16 @@
 Docs:
 - https://help.aliyun.com/zh/model-studio/asr-model
 - https://help.aliyun.com/zh/model-studio/non-realtime-speech-recognition-user-guide
+- https://help.aliyun.com/zh/model-studio/improve-asr-accuracy
 
 Short recordings (≤5 min) use qwen-audio-3.1-asr-flash with
 speaker_diarization_enabled. Longer recordings use
 qwen-audio-3.1-asr-flash-filetrans with diarization_enabled and a public URL.
 qwen-audio-3.1-asr-flash-message is for short real-time voice messages and is
 not used.
+
+Instant hotwords, when present, are parameters.vocabulary: an object of
+text to weight. An empty list omits that field. vocabulary_id is not used.
 
 Speaker diarization accepts mono audio only. Callers downmix before building
 these requests. This module does not upload audio and does not call the summary
@@ -17,10 +21,20 @@ model.
 
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import dataclass
 from enum import Enum
 
-from app.errors import AsrError, AudioTooLong, ConfigError, InvalidAudio
+from app.errors import (
+    AsrError,
+    AudioTooLong,
+    ConfigError,
+    InvalidAudio,
+    InvalidHotwords,
+    NoSpeech,
+    indicates_no_speech,
+)
 from app.schemas import Sentence, Transcript
 
 SHORT_MODEL = "qwen-audio-3.1-asr-flash"
@@ -38,6 +52,15 @@ MONO_MIME = "audio/mp4"
 DIARIZATION_WARNING = (
     "说话人分离建议音频不超过 2 小时。本次仍会提交长音频转写，但可能失败或超时。"
 )
+
+DEFAULT_HOTWORD_WEIGHT = 4
+MAX_HOTWORDS = 2000
+MAX_SUPER_HOTWORDS = 50
+SUPER_HOTWORD_WEIGHT = 50
+HOTWORD_WEIGHTS = frozenset({1, 2, 3, 4, 5, SUPER_HOTWORD_WEIGHT})
+MAX_NON_ASCII_HOTWORD_CHARS = 15
+MAX_ASCII_HOTWORD_SEGMENTS = 7
+MAX_HOTWORDS_JSON_CHARS = 2_000_000
 
 
 class AsrRoute(str, Enum):
@@ -75,7 +98,123 @@ def diarization_warning_for(duration_seconds: float, route: AsrRoute) -> str | N
     return None
 
 
-def build_flash_request(*, data: str, sample_rate: int = MONO_SAMPLE_RATE_HZ) -> dict:
+@dataclass(frozen=True)
+class Hotword:
+    text: str
+    weight: int = DEFAULT_HOTWORD_WEIGHT
+
+
+def parse_hotwords_field(raw: str | None) -> list[Hotword]:
+    """Parse the multipart `hotwords` field. Blank means no instant hotwords."""
+
+    if raw is None:
+        return []
+    if not isinstance(raw, str):
+        raise InvalidHotwords("热词格式无效。")
+    if not raw.strip():
+        return []
+    if len(raw) > MAX_HOTWORDS_JSON_CHARS:
+        raise InvalidHotwords("热词列表过大。")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise InvalidHotwords("热词格式无效。") from exc
+    if payload is None:
+        return []
+    return normalize_hotwords(payload)
+
+
+def normalize_hotwords(hotwords: list | None) -> list[Hotword]:
+    """Validate instant hotwords. Duplicate text keeps the later weight."""
+
+    if not hotwords:
+        return []
+    if not isinstance(hotwords, list):
+        raise InvalidHotwords("热词需要是列表。")
+    ordered: dict[str, Hotword] = {}
+    for item in hotwords:
+        word = _parse_hotword(item)
+        ordered[word.text] = word
+    words = list(ordered.values())
+    if len(words) > MAX_HOTWORDS:
+        raise InvalidHotwords("热词最多 2000 个。")
+    super_count = sum(1 for word in words if word.weight == SUPER_HOTWORD_WEIGHT)
+    if super_count > MAX_SUPER_HOTWORDS:
+        raise InvalidHotwords("超级热词最多 50 个。")
+    return words
+
+
+def vocabulary_parameters(hotwords: list | None) -> dict[str, int] | None:
+    """Bailian parameters.vocabulary, or None when the list is empty."""
+
+    words = normalize_hotwords(hotwords)
+    if not words:
+        return None
+    return {word.text: word.weight for word in words}
+
+
+def _parse_hotword(item: object) -> Hotword:
+    if isinstance(item, Hotword):
+        return Hotword(_validate_hotword_text(item.text), _parse_weight(item.weight))
+    if isinstance(item, str):
+        return Hotword(_validate_hotword_text(item), DEFAULT_HOTWORD_WEIGHT)
+    if isinstance(item, dict):
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str):
+            raise InvalidHotwords("热词格式无效。")
+        if "weight" in item:
+            weight = _parse_weight(item.get("weight"))
+        else:
+            weight = DEFAULT_HOTWORD_WEIGHT
+        return Hotword(_validate_hotword_text(raw_text), weight)
+    raise InvalidHotwords("热词格式无效。")
+
+
+def _parse_weight(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidHotwords("热词权重只能是 1 到 5，或 50。")
+    if isinstance(value, float) and not value.is_integer():
+        raise InvalidHotwords("热词权重只能是 1 到 5，或 50。")
+    weight = int(value)
+    if weight not in HOTWORD_WEIGHTS:
+        raise InvalidHotwords("热词权重只能是 1 到 5，或 50。")
+    return weight
+
+
+def _validate_hotword_text(text: str) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        raise InvalidHotwords("热词不能为空。")
+    if any(ord(char) < 32 or ord(char) == 127 for char in cleaned):
+        raise InvalidHotwords("热词不能包含控制字符。")
+    if cleaned.isascii():
+        if len(cleaned.split()) > MAX_ASCII_HOTWORD_SEGMENTS:
+            raise InvalidHotwords(f"热词「{_preview(cleaned)}」不能超过 7 段。")
+    elif len(cleaned) > MAX_NON_ASCII_HOTWORD_CHARS:
+        raise InvalidHotwords(f"热词「{_preview(cleaned)}」不能超过 15 个字符。")
+    return cleaned
+
+
+def _preview(text: str) -> str:
+    if len(text) <= 20:
+        return text
+    return text[:20] + "…"
+
+
+def _with_vocabulary(parameters: dict, hotwords: list | None) -> dict:
+    vocabulary = vocabulary_parameters(hotwords)
+    if vocabulary is None:
+        return parameters
+    parameters["vocabulary"] = vocabulary
+    return parameters
+
+
+def build_flash_request(
+    *,
+    data: str,
+    sample_rate: int = MONO_SAMPLE_RATE_HZ,
+    hotwords: list | None = None,
+) -> dict:
     """Synchronous multimodal-generation body for a mono clip of at most 5 minutes.
 
     `data` is a public URL or a Base64 data URI. m4a uses audio/mp4.
@@ -99,15 +238,18 @@ def build_flash_request(*, data: str, sample_rate: int = MONO_SAMPLE_RATE_HZ) ->
                 }
             ]
         },
-        "parameters": {
-            "format": MONO_FORMAT,
-            "sample_rate": str(sample_rate),
-            "speaker_diarization_enabled": True,
-        },
+        "parameters": _with_vocabulary(
+            {
+                "format": MONO_FORMAT,
+                "sample_rate": str(sample_rate),
+                "speaker_diarization_enabled": True,
+            },
+            hotwords,
+        ),
     }
 
 
-def build_filetrans_request(*, file_url: str) -> dict:
+def build_filetrans_request(*, file_url: str, hotwords: list | None = None) -> dict:
     """Async file-transcription body. Audio must already be mono and publicly readable."""
 
     model = assert_model_allowed(LONG_MODEL)
@@ -118,7 +260,7 @@ def build_filetrans_request(*, file_url: str) -> dict:
     return {
         "model": model,
         "input": {"file_urls": [file_url]},
-        "parameters": {"diarization_enabled": True},
+        "parameters": _with_vocabulary({"diarization_enabled": True}, hotwords),
     }
 
 
@@ -147,6 +289,8 @@ def authorized_headers(api_key: str) -> dict[str, str]:
 
 def parse_flash_response(payload: dict) -> Transcript:
     if payload.get("code") and not payload.get("output"):
+        if indicates_no_speech(payload.get("code"), payload.get("message")):
+            raise NoSpeech(str(payload.get("message") or payload.get("code")))
         raise AsrError(str(payload.get("message") or payload.get("code")))
     output = payload.get("output") or {}
     if not output:

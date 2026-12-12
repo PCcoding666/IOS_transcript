@@ -1,9 +1,11 @@
 import json
 
 import httpx
+import pytest
 
 from app.asr import LONG_MODEL, SHORT_MODEL, build_filetrans_request, build_flash_request
 from app.clients import DashScopeAsrClient, DashScopeSummarizer
+from app.errors import NO_SPEECH_MESSAGE, NO_SPEECH_UPSTREAM, AsrError, NoSpeech
 from app.summary import build_summary_request
 from tests.support import settings
 
@@ -131,3 +133,100 @@ def test_summary_http_call_posts_text_to_the_text_generation_api(tmp_path):
     assert "input_audio" not in request.content.decode()
     assert "file_urls" not in request.content.decode()
     assert text == "要点：一件事。"
+
+
+def test_short_audio_without_speech_is_not_an_asr_failure(tmp_path):
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"code": "CLIENT_ERROR", "message": NO_SPEECH_UPSTREAM},
+        )
+
+    client = DashScopeAsrClient(settings(tmp_path), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(NoSpeech) as caught:
+        client.transcribe_short(build_flash_request(data="data:audio/mp4;base64,YQ=="))
+    assert caught.value.code == "no_speech"
+    assert caught.value.message == NO_SPEECH_MESSAGE
+    assert caught.value.upstream == NO_SPEECH_UPSTREAM
+
+
+def test_other_short_audio_client_error_stays_a_failure(tmp_path):
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"code": "CLIENT_ERROR", "message": "InvalidParameter"})
+
+    client = DashScopeAsrClient(settings(tmp_path), httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(AsrError) as caught:
+        client.transcribe_short(build_flash_request(data="data:audio/mp4;base64,YQ=="))
+    assert not isinstance(caught.value, NoSpeech)
+    assert caught.value.message == "InvalidParameter"
+    assert caught.value.code == "asr"
+
+
+def test_filetrans_task_without_speech_is_not_an_asr_failure(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/transcription"):
+            return httpx.Response(200, json={"output": {"task_id": "task-quiet", "task_status": "PENDING"}})
+        return httpx.Response(
+            200,
+            json={"output": {"task_status": "FAILED", "code": NO_SPEECH_UPSTREAM, "message": NO_SPEECH_UPSTREAM}},
+        )
+
+    client = DashScopeAsrClient(
+        settings(tmp_path),
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _seconds: None,
+    )
+    with pytest.raises(NoSpeech) as caught:
+        client.transcribe_long(build_filetrans_request(file_url="https://example.test/long.m4a"))
+    assert caught.value.code == "no_speech"
+    assert caught.value.message == NO_SPEECH_MESSAGE
+
+
+def test_filetrans_subtask_without_speech_is_not_an_asr_failure(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/transcription"):
+            return httpx.Response(200, json={"output": {"task_id": "task-sub", "task_status": "PENDING"}})
+        return httpx.Response(
+            200,
+            json={
+                "output": {
+                    "task_status": "SUCCEEDED",
+                    "results": [
+                        {
+                            "subtask_status": "FAILED",
+                            "code": NO_SPEECH_UPSTREAM,
+                            "message": NO_SPEECH_UPSTREAM,
+                        }
+                    ],
+                }
+            },
+        )
+
+    client = DashScopeAsrClient(
+        settings(tmp_path),
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _seconds: None,
+    )
+    with pytest.raises(NoSpeech):
+        client.transcribe_long(build_filetrans_request(file_url="https://example.test/long.m4a"))
+
+
+def test_filetrans_task_failure_with_another_code_stays_a_failure(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/transcription"):
+            return httpx.Response(200, json={"output": {"task_id": "task-down", "task_status": "PENDING"}})
+        return httpx.Response(
+            200,
+            json={"output": {"task_status": "FAILED", "code": "InternalError", "message": "服务暂时不可用"}},
+        )
+
+    client = DashScopeAsrClient(
+        settings(tmp_path),
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _seconds: None,
+    )
+    with pytest.raises(AsrError) as caught:
+        client.transcribe_long(build_filetrans_request(file_url="https://example.test/long.m4a"))
+    assert not isinstance(caught.value, NoSpeech)
+    assert caught.value.message == "服务暂时不可用"
+    assert NO_SPEECH_UPSTREAM not in caught.value.message

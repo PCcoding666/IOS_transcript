@@ -27,6 +27,13 @@ jobs:
             VoiceMemoTranscript/BackgroundUploadCenter.swift \
             tests/UploadRetryTests.swift
           /tmp/upload-retry-tests
+      - name: Test summary markdown parser
+        working-directory: ios
+        run: |
+          swiftc -o /tmp/markdown-document-tests \
+            VoiceMemoTranscript/MarkdownDocument.swift \
+            tests/MarkdownDocumentTests.swift
+          /tmp/markdown-document-tests
       - name: Build without a signing certificate
         working-directory: ios
         run: |

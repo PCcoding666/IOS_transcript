@@ -46,3 +46,6 @@ class JobOut(BaseModel):
     transcript: Transcript | None = None
     summary: str | None = None
     error: str | None = None
+    # Kept on `failed` so clients that only stop polling for completed/failed
+    # do not wait until timeout. `no_speech` is an empty result, not an outage.
+    error_code: str | None = None

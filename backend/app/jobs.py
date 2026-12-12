@@ -9,7 +9,7 @@ import httpx
 
 from app.clients import DashScopeAsrClient, DashScopeSummarizer
 from app.config import Settings
-from app.errors import AppError
+from app.errors import NO_SPEECH_MESSAGE, AppError, AsrError, NoSpeech, indicates_no_speech
 from app.pipeline import transcribe
 from app.schemas import JobOut
 from app.storage import build_storage
@@ -49,6 +49,7 @@ def process_job(
     settings: Settings,
     store: JobStore,
     http: httpx.Client | None = None,
+    hotwords: list | None = None,
 ) -> None:
     store.update(job_id, status="processing")
     owns_client = http is None
@@ -60,11 +61,13 @@ def process_job(
             asr=DashScopeAsrClient(settings, client),
             summarizer=DashScopeSummarizer(settings, client),
             storage=build_storage(settings),
+            hotwords=hotwords,
         )
         store.update(
             job_id,
             status="completed",
             error=None,
+            error_code=None,
             duration_seconds=payload.duration_seconds,
             asr_model=payload.asr_model,
             preprocess=payload.preprocess,
@@ -74,11 +77,21 @@ def process_job(
         )
         logger.info("job %s completed model=%s duration=%.2fs", job_id, payload.asr_model, payload.duration_seconds)
     except AppError as exc:
-        logger.warning("job %s failed: %s", job_id, exc.message)
-        store.update(job_id, status="failed", error=exc.message)
+        if _is_no_speech(exc):
+            upstream = exc.upstream if isinstance(exc, NoSpeech) else exc.message
+            logger.info("job %s no speech: %s", job_id, upstream)
+            store.update(
+                job_id,
+                status="failed",
+                error=NO_SPEECH_MESSAGE,
+                error_code=NoSpeech.code,
+            )
+        else:
+            logger.warning("job %s failed: %s", job_id, exc.message)
+            store.update(job_id, status="failed", error=exc.message, error_code=exc.code)
     except Exception:
         logger.exception("job %s failed", job_id)
-        store.update(job_id, status="failed", error="转写失败。请查看后端日志。")
+        store.update(job_id, status="failed", error="转写失败。请查看后端日志。", error_code=None)
     finally:
         try:
             source.unlink(missing_ok=True)
@@ -87,3 +100,9 @@ def process_job(
                 source.unlink()
         if owns_client:
             client.close()
+
+
+def _is_no_speech(exc: AppError) -> bool:
+    if isinstance(exc, NoSpeech):
+        return True
+    return isinstance(exc, AsrError) and indicates_no_speech(exc.message)
