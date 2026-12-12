@@ -279,34 +279,68 @@ final class MemoStore: ObservableObject {
         filename: String,
         config: BackendConfig
     ) async {
-        // Let the list draw "上传中" before the local file copy blocks the main thread.
         await Task.yield()
         let lease = BackgroundLease()
         lease.begin("voice-memo-upload")
         defer { lease.end() }
         let bodyURL = uploadBodyURL(memoID: identity.memoID, token: identity.token)
-        do {
-            try? fileManager.removeItem(at: bodyURL)
-            allowReadWhileLocked(audio)
-            // The copy is local. A background task keeps it going if the user
-            // leaves during it; nsurlsessiond takes over once the task exists.
-            let request = try TranscriptionClient().prepareUpload(
-                audioURL: audio,
+        // Copying an hour-long recording is synchronous. Do it off the main actor
+        // so the list stays responsive, then hop back before touching the session.
+        let copy = Task.detached {
+            try Self.prepareMultipartBody(
+                audio: audio,
                 filename: filename,
                 config: config,
                 bodyURL: bodyURL
             )
-            allowReadWhileLocked(bodyURL)
-            guard activeTokens[identity.memoID] == identity.token else {
-                try? fileManager.removeItem(at: bodyURL)
+        }
+        do {
+            let request = try await withTaskCancellationHandler {
+                try await copy.value
+            } onCancel: {
+                copy.cancel()
+            }
+            guard !Task.isCancelled, activeTokens[identity.memoID] == identity.token else {
+                try? FileManager.default.removeItem(at: bodyURL)
                 return
             }
             uploads.enqueue(request: request, fromFile: bodyURL, identity: identity)
+        } catch is CancellationError {
+            try? FileManager.default.removeItem(at: bodyURL)
         } catch {
-            try? fileManager.removeItem(at: bodyURL)
+            try? FileManager.default.removeItem(at: bodyURL)
             guard activeTokens[identity.memoID] == identity.token else { return }
             handleUploadFailure(id: identity.memoID, attempt: identity.attempt, error: error, config: config)
         }
+    }
+
+    /// Builds the multipart file away from the main actor. Safe to call from a detached task.
+    nonisolated private static func prepareMultipartBody(
+        audio: URL,
+        filename: String,
+        config: BackendConfig,
+        bodyURL: URL
+    ) throws -> URLRequest {
+        try? FileManager.default.removeItem(at: bodyURL)
+        protectForBackgroundRead(audio)
+        let request = try TranscriptionClient().prepareUpload(
+            audioURL: audio,
+            filename: filename,
+            config: config,
+            bodyURL: bodyURL
+        )
+        protectForBackgroundRead(bodyURL)
+        return request
+    }
+
+    nonisolated private static func protectForBackgroundRead(_ url: URL) {
+        // Default Complete protection cannot be read by nsurlsessiond after the
+        // phone locks. Complete-until-first-unlock stays readable after the
+        // first unlock since boot.
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path
+        )
     }
 
     private func recoverInterruptedUploads() async {
@@ -566,13 +600,7 @@ final class MemoStore: ObservableObject {
     }
 
     private func allowReadWhileLocked(_ url: URL) {
-        // Default Complete protection cannot be read by nsurlsessiond after the
-        // phone locks. Complete-until-first-unlock stays readable after the
-        // first unlock since boot.
-        try? fileManager.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
+        Self.protectForBackgroundRead(url)
     }
 
     private var uploadDirectory: URL {

@@ -196,12 +196,17 @@ struct TranscriptionClient {
         do {
             try output.write(contentsOf: header)
             while true {
+                // A cancelled retry or delete should stop between chunks instead of
+                // copying the rest of an hour-long recording.
+                try Task.checkCancellation()
                 guard let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
                 try output.write(contentsOf: chunk)
             }
             var footer = Data()
             footer.appendUTF8("\r\n--\(boundary)--\r\n")
             try output.write(contentsOf: footer)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw TranscriptionClientError.unreadableFile
         }
