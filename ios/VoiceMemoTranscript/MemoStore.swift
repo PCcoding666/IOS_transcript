@@ -168,7 +168,7 @@ final class MemoStore: ObservableObject {
         Task { [weak self] in
             await self?.uploads.cancel(memoID: id)
             guard let self, self.activeTokens[id] == pending else { return }
-            self.startUpload(id, config: config, resetAttempts: true)
+            self.startUpload(id: id, config: config, resetAttempts: true)
         }
     }
 
@@ -326,7 +326,7 @@ final class MemoStore: ObservableObject {
             if runningIDs.contains(memo.id) { continue }
             if activeTokens[memo.id] != nil { continue }
             if retryTasks[memo.id] != nil { continue }
-            startUpload(memo.id, config: config, resetAttempts: false)
+            startUpload(id: memo.id, config: config, resetAttempts: false)
         }
     }
 
@@ -449,7 +449,7 @@ final class MemoStore: ObservableObject {
                 return
             }
             let configNow = self.backendConfig ?? config
-            self.startUpload(id, config: configNow, resetAttempts: false)
+            self.startUpload(id: id, config: configNow, resetAttempts: false)
             self.retryTasks[id] = nil
         }
     }
