@@ -6,6 +6,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var healthMessage: String?
+    @State private var draft = ""
+    @State private var hotwordMessage: String?
 
     var body: some View {
         Form {
@@ -26,6 +28,60 @@ struct SettingsView: View {
                 Text("后端地址")
             } footer: {
                 Text("模拟器可以用 127.0.0.1。真机请填电脑的局域网地址，手机和电脑在同一网络，后端需监听 0.0.0.0。")
+            }
+
+            Section {
+                ForEach(settings.hotwords) { word in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text(word.text)
+                            .lineLimit(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Menu {
+                            ForEach(Hotword.weights, id: \.self) { weight in
+                                Button {
+                                    hotwordMessage = settings.setHotwordWeight(id: word.id, weight: weight)
+                                } label: {
+                                    if weight == word.weight {
+                                        Label("\(weight)", systemImage: "checkmark")
+                                    } else {
+                                        Text("\(weight)")
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text("\(word.weight)")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 24, alignment: .trailing)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("权重")
+                        .accessibilityValue("\(word.weight)")
+                    }
+                }
+                .onDelete { settings.removeHotwords(at: $0) }
+
+                HStack(spacing: 12) {
+                    TextField("词语", text: $draft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit(addDraft)
+                    Button(action: addDraft) {
+                        Image(systemName: "plus")
+                            .font(.body.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("添加")
+                }
+                if let hotwordMessage {
+                    Text(hotwordMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text("热词")
             }
 
             Section {
@@ -67,12 +123,23 @@ struct SettingsView: View {
             }
         }
         .onAppear { store.refreshAppGroupStatus() }
+        .onChange(of: draft) { _, _ in
+            hotwordMessage = nil
+        }
     }
 
     private var appVersion: String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         return "\(short) (\(build))"
+    }
+
+    private func addDraft() {
+        let message = settings.addHotword(draft)
+        hotwordMessage = message
+        if message == nil {
+            draft = ""
+        }
     }
 
     private func checkHealth() async {

@@ -183,8 +183,21 @@ private func run() {
         let file = try Data(contentsOf: body)
         check(file.count > payload.count, "multipart body is larger than the audio")
         check(file.range(of: Data("filename=\"南海渔村.m4a\"".utf8)) != nil, "filename is in the multipart body")
+        check(file.range(of: Data("name=\"hotwords\"".utf8)) == nil, "an empty hotword list is omitted")
         check(file.range(of: payload) != nil, "audio bytes are copied through")
         check(file.prefix(2 + boundary.count) == Data("--\(boundary)".utf8), "body starts with the boundary")
+        try? FileManager.default.removeItem(at: body)
+        let withWords = BackendConfig(
+            baseURL: "http://127.0.0.1:8000",
+            sharedToken: "",
+            hotwords: [Hotword(text: "祺元", weight: 5)]
+        )
+        _ = try client.prepareUpload(audioURL: audio, filename: "a.m4a", config: withWords, bodyURL: body)
+        let worded = try Data(contentsOf: body)
+        check(worded.range(of: Data("name=\"hotwords\"".utf8)) != nil, "hotwords are a multipart field")
+        check(worded.range(of: Data("\"text\":\"祺元\"".utf8)) != nil, "hotword text is in the body")
+        check(worded.range(of: Data("\"weight\":5".utf8)) != nil, "hotword weight is in the body")
+        check(worded.range(of: payload) != nil, "audio is still copied when hotwords are sent")
         try? FileManager.default.removeItem(at: body)
         let authed = try client.prepareUpload(
             audioURL: audio,

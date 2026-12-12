@@ -54,6 +54,7 @@ def transcribe(
     storage: ObjectStorage | None,
     probe=probe_audio,
     downmix=downmix_to_mono,
+    hotwords: list | None = None,
 ) -> TranscriptionPayload:
     settings.require_api_key()
     settings.require_asr_models()
@@ -74,11 +75,12 @@ def transcribe(
             format=MONO_FORMAT,
         )
         if route is AsrRoute.FLASH:
-            body = build_flash_request(data=audio_data_uri(mono_path))
+            body = build_flash_request(data=audio_data_uri(mono_path), hotwords=hotwords)
             logger.info(
-                "asr route=flash duration=%.2fs channels_in=%s",
+                "asr route=flash duration=%.2fs channels_in=%s hotwords=%d",
                 info.duration_seconds,
                 info.channels,
+                len(hotwords or []),
             )
             transcript = asr.transcribe_short(body)
             model = body["model"]
@@ -91,11 +93,12 @@ def transcribe(
             key = f"transcriptions/{uuid4().hex}.{MONO_FORMAT}"
             file_url = storage.upload_and_get_url(mono_path, key, MONO_MIME)
             object_key = key
-            body = build_filetrans_request(file_url=file_url)
+            body = build_filetrans_request(file_url=file_url, hotwords=hotwords)
             logger.info(
-                "asr route=filetrans duration=%.2fs object_key=%s",
+                "asr route=filetrans duration=%.2fs object_key=%s hotwords=%d",
                 info.duration_seconds,
                 object_key,
+                len(hotwords or []),
             )
             transcript = asr.transcribe_long(body)
             model = body["model"]

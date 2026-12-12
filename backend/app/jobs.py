@@ -49,6 +49,7 @@ def process_job(
     settings: Settings,
     store: JobStore,
     http: httpx.Client | None = None,
+    hotwords: list | None = None,
 ) -> None:
     store.update(job_id, status="processing")
     owns_client = http is None
@@ -60,6 +61,7 @@ def process_job(
             asr=DashScopeAsrClient(settings, client),
             summarizer=DashScopeSummarizer(settings, client),
             storage=build_storage(settings),
+            hotwords=hotwords,
         )
         store.update(
             job_id,

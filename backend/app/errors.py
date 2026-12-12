@@ -26,6 +26,10 @@ class InvalidAudio(AppError):
     code = "invalid_audio"
 
 
+class InvalidHotwords(AppError):
+    code = "invalid_hotwords"
+
+
 class AudioTooLong(AppError):
     status = 413
     code = "audio_too_long"

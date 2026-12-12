@@ -15,9 +15,18 @@ from app.asr import (
     flash_headers,
     parse_filetrans_document,
     parse_flash_response,
+    parse_hotwords_field,
     select_route,
 )
-from app.errors import NO_SPEECH_UPSTREAM, AsrError, AudioTooLong, ConfigError, InvalidAudio, NoSpeech
+from app.errors import (
+    NO_SPEECH_UPSTREAM,
+    AsrError,
+    AudioTooLong,
+    ConfigError,
+    InvalidAudio,
+    InvalidHotwords,
+    NoSpeech,
+)
 
 
 @pytest.mark.parametrize(
@@ -64,6 +73,98 @@ def test_flash_request_enables_speaker_diarization_for_m4a():
 def test_flash_request_accepts_public_url():
     body = build_flash_request(data="https://example.test/clip.m4a")
     assert body["input"]["messages"][0]["content"][0]["input_audio"]["data"].startswith("https://")
+
+
+@pytest.mark.parametrize("hotwords", [None, []])
+def test_empty_hotwords_omit_vocabulary_on_both_routes(hotwords):
+    flash = build_flash_request(data="data:audio/mp4;base64,YQ==", hotwords=hotwords)
+    long = build_filetrans_request(file_url="https://example.test/long.m4a", hotwords=hotwords)
+
+    assert "vocabulary" not in flash["parameters"]
+    assert "vocabulary" not in long["parameters"]
+    assert "vocabulary_id" not in flash["parameters"]
+    assert "vocabulary_id" not in long["parameters"]
+    assert flash["parameters"]["speaker_diarization_enabled"] is True
+    assert long["parameters"] == {"diarization_enabled": True}
+
+
+def test_hotwords_are_instant_vocabulary_on_both_routes():
+    hotwords = ["祺元", {"text": "洛柯", "weight": 5}, {"text": "璇枢"}]
+    expected = {"祺元": 4, "洛柯": 5, "璇枢": 4}
+
+    flash = build_flash_request(data="https://example.test/clip.m4a", hotwords=hotwords)
+    long = build_filetrans_request(file_url="https://example.test/long.m4a", hotwords=hotwords)
+
+    assert flash["model"] == SHORT_MODEL
+    assert long["model"] == LONG_MODEL
+    assert flash["parameters"]["vocabulary"] == expected
+    assert long["parameters"]["vocabulary"] == expected
+    assert flash["parameters"]["speaker_diarization_enabled"] is True
+    assert long["parameters"]["diarization_enabled"] is True
+    assert "vocabulary_id" not in flash["parameters"]
+    assert "vocabulary_id" not in long["parameters"]
+
+
+def test_parsed_hotword_objects_are_sent_on_both_routes():
+    hotwords = parse_hotwords_field('[{"text": "祺元", "weight": 5}, {"text": "洛柯"}]')
+    flash = build_flash_request(data="https://example.test/clip.m4a", hotwords=hotwords)
+    long = build_filetrans_request(file_url="https://example.test/long.m4a", hotwords=hotwords)
+    assert flash["parameters"]["vocabulary"] == {"祺元": 5, "洛柯": 4}
+    assert long["parameters"]["vocabulary"] == {"祺元": 5, "洛柯": 4}
+    assert flash["parameters"]["speaker_diarization_enabled"] is True
+    assert long["parameters"]["diarization_enabled"] is True
+
+
+def test_later_duplicate_hotword_keeps_its_weight():
+    body = build_flash_request(
+        data="https://example.test/clip.m4a",
+        hotwords=["祺元", {"text": "祺元", "weight": 2}],
+    )
+    assert body["parameters"]["vocabulary"] == {"祺元": 2}
+
+
+def test_hotword_text_and_weight_limits():
+    accepted = build_filetrans_request(
+        file_url="https://example.test/long.m4a",
+        hotwords=[
+            "字" * 15,
+            "one two three four five six seven",
+            {"text": "超级", "weight": 50},
+        ],
+    )
+    vocabulary = accepted["parameters"]["vocabulary"]
+    assert vocabulary["字" * 15] == 4
+    assert vocabulary["one two three four five six seven"] == 4
+    assert vocabulary["超级"] == 50
+
+    with pytest.raises(InvalidHotwords):
+        build_flash_request(data="https://example.test/a.m4a", hotwords=["字" * 16])
+    with pytest.raises(InvalidHotwords):
+        build_flash_request(
+            data="https://example.test/a.m4a",
+            hotwords=["one two three four five six seven eight"],
+        )
+    with pytest.raises(InvalidHotwords):
+        build_flash_request(
+            data="https://example.test/a.m4a",
+            hotwords=[{"text": "祺元", "weight": 6}],
+        )
+    with pytest.raises(InvalidHotwords):
+        build_filetrans_request(
+            file_url="https://example.test/long.m4a",
+            hotwords=[{"text": f"词{index}", "weight": 50} for index in range(51)],
+        )
+
+
+def test_parse_hotwords_field_defaults_weight_and_blank_is_empty():
+    assert parse_hotwords_field(None) == []
+    assert parse_hotwords_field("  ") == []
+    assert parse_hotwords_field("[]") == []
+    assert parse_hotwords_field("null") == []
+    words = parse_hotwords_field('[{"text": "祺元"}, "洛柯"]')
+    assert [(word.text, word.weight) for word in words] == [("祺元", 4), ("洛柯", 4)]
+    with pytest.raises(InvalidHotwords):
+        parse_hotwords_field("{")
 
 
 def test_filetrans_request_uses_public_url_and_diarization_flag():

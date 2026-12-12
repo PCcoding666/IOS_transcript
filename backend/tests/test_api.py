@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -10,7 +12,7 @@ from app.schemas import Sentence, Transcript
 from tests.support import settings
 
 
-def _processor(job_id, source, _settings, store):
+def _processor(job_id, source, _settings, store, hotwords=None):
     store.update(
         job_id,
         status="completed",
@@ -172,6 +174,45 @@ def test_job_json_exposes_no_speech_code(tmp_path, monkeypatch):
     assert failed_body["status"] == "failed"
     assert failed_body["error_code"] == "asr"
     assert failed_body["error"] == "上游请求失败（HTTP 503）。"
+
+
+def test_hotwords_are_optional_and_forwarded_without_a_token(tmp_path):
+    seen = []
+
+    def processor(job_id, source, _settings, store, hotwords=None):
+        seen.append(hotwords)
+        _processor(job_id, source, _settings, store)
+
+    client = _client(tmp_path, processor=processor)
+    missing = client.post("/v1/transcriptions", files={"file": ("a.m4a", b"abc", "audio/mp4")})
+    assert missing.status_code == 202
+    assert seen[-1] == []
+
+    blank = client.post(
+        "/v1/transcriptions",
+        data={"hotwords": "[]"},
+        files={"file": ("a.m4a", b"abc", "audio/mp4")},
+    )
+    assert blank.status_code == 202
+    assert seen[-1] == []
+
+    payload = json.dumps([{"text": "祺元", "weight": 5}, "洛柯"], ensure_ascii=False)
+    sent = client.post(
+        "/v1/transcriptions",
+        data={"hotwords": payload},
+        files={"file": ("a.m4a", b"abc", "audio/mp4")},
+    )
+    assert sent.status_code == 202
+    assert [(word.text, word.weight) for word in seen[-1]] == [("祺元", 5), ("洛柯", 4)]
+
+    rejected = client.post(
+        "/v1/transcriptions",
+        data={"hotwords": json.dumps([{"text": "祺元", "weight": 9}])},
+        files={"file": ("a.m4a", b"abc", "audio/mp4")},
+    )
+    assert rejected.status_code == 400
+    assert rejected.json()["code"] == "invalid_hotwords"
+    assert len(seen) == 3
 
 
 def test_object_url_helpers(tmp_path):
