@@ -40,7 +40,7 @@ struct MemoDetailView: View {
                 Section {
                     HStack(spacing: 12) {
                         ProgressView()
-                        Text(memo.status == .uploading ? "正在上传…" : "正在转写并生成摘要…")
+                        Text(store.activityLine(for: memo))
                     }
                 }
             }

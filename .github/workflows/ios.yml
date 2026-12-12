@@ -15,6 +15,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: Show Xcode
         run: xcodebuild -version
+      - name: Test upload retry policy
+        working-directory: ios
+        run: |
+          swiftc -swift-version 5 -parse-as-library -o /tmp/upload-retry-tests \
+            -framework Combine \
+            VoiceMemoTranscript/AppSettings.swift \
+            VoiceMemoTranscript/TranscriptionClient.swift \
+            VoiceMemoTranscript/UploadRetry.swift \
+            VoiceMemoTranscript/BackgroundUploadCenter.swift \
+            tests/UploadRetryTests.swift
+          /tmp/upload-retry-tests
       - name: Build without a signing certificate
         working-directory: ios
         run: |
